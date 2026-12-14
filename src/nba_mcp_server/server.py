@@ -2043,6 +2043,44 @@ async def team_overview(team: str, season: str | None = None) -> list[TextConten
     return await _tool_impl("team_overview", _args, _impl)
 
 
+
+@mcp.tool(description="NBA player or team rebound tracking: chances, conversion, contested and deferred rebounds, with historical date cutoff and recent-game filters.")
+async def get_rebound_tracking(season: str | None = None, last_n_games: int = 0, date_to: str = "", team: str = "", player: str = "", player_or_team: str = "Player") -> list[TextContent]:
+    season = season or get_current_season()
+    args = {"season": season, "last_n_games": last_n_games, "date_to": date_to, "team": team, "player": player, "player_or_team": player_or_team}
+    async def impl():
+        if player_or_team not in ("Player", "Team") or not 0 <= last_n_games <= 82:
+            raise ValueError("Invalid tracking filters")
+        if player and player_or_team != "Player":
+            raise ValueError("Player filter requires Player mode")
+        cutoff = datetime.strptime(date_to, "%Y-%m-%d").strftime("%m/%d/%Y") if date_to else ""
+        params = dict.fromkeys("College Conference Country DateFrom Division DraftPick DraftYear GameScope Height Location Outcome PlayerExperience PlayerPosition SeasonSegment StarterBench VsConference VsDivision Weight".split(), "")
+        params.update({"DateTo": cutoff, "LeagueID": "00", "LastNGames": last_n_games, "Month": 0, "OpponentTeamID": 0, "PORound": 0, "PerMode": "Totals", "PlayerOrTeam": player_or_team, "PtMeasureType": "Rebounding", "Season": season, "SeasonType": "Regular Season", "TeamID": _resolve_team(team)[0] if team else 0})
+        payload = await fetch_nba_data(f"{NBA_STATS_API}/leaguedashptstats", params)
+        if not payload:
+            raise ValueError("NBA tracking endpoint unavailable; do not substitute zero chances")
+        rows = []
+        for rs in payload.get("resultSets", []):
+            headers = rs.get("headers", [])
+            if "REB_CHANCES" not in headers:
+                continue
+            rows.extend(dict(zip(headers, row)) for row in rs.get("rowSet", []) if len(row) == len(headers))
+        if player:
+            query = player.strip().casefold()
+            rows = [row for row in rows if str(row.get("PLAYER_ID")) == query or str(row.get("PLAYER_NAME", "")).casefold() == query]
+        if not rows:
+            raise ValueError("No matching rebound tracking rows")
+        for row in rows:
+            minutes = row.get("MIN")
+            chances = row.get("REB_CHANCES")
+            if isinstance(minutes, (int, float)) and minutes > 0 and isinstance(chances, (int, float)):
+                row["CHANCES_PER_MINUTE"] = chances / minutes
+            if isinstance(chances, (int, float)) and chances > 0 and isinstance(row.get("REB"), (int, float)):
+                row["RAW_CONVERSION"] = row["REB"] / chances
+        return f"{len(rows)} rebound tracking rows; totals mode", {"rows": rows, "filters": args, "source": "NBA leaguedashptstats", "per_mode": "Totals"}
+    return await _tool_impl("get_rebound_tracking", args, impl)
+
+
 # ==================== Entrypoints ====================
 
 
