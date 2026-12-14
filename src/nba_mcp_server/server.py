@@ -2081,6 +2081,105 @@ async def get_rebound_tracking(season: str | None = None, last_n_games: int = 0,
     return await _tool_impl("get_rebound_tracking", args, impl)
 
 
+
+# ==================== Assist tracking ====================
+
+def _assist_rows(payload, required):
+    if not payload:
+        raise ValueError("NBA endpoint unavailable; missing data is not zero")
+    sets = payload.get("resultSets", payload.get("resultSet", []))
+    if isinstance(sets, dict):
+        sets = [sets]
+    rows = []
+    for rs in sets:
+        headers = rs.get("headers", [])
+        if required in headers:
+            rows.extend(dict(zip(headers, row)) for row in rs.get("rowSet", []) if len(row) == len(headers))
+    if not rows:
+        raise ValueError(f"No matching rows containing {required}")
+    return rows
+
+
+def _assist_ratio(row, numerator, denominator, output):
+    n, d = row.get(numerator), row.get(denominator)
+    if isinstance(n, (int, float)) and isinstance(d, (int, float)) and d > 0:
+        row[output] = n / d
+
+
+def _assist_cutoff(date_to):
+    return datetime.strptime(date_to, "%Y-%m-%d").strftime("%m/%d/%Y") if date_to else ""
+
+
+async def _assist_tracking(measure, required, args):
+    if not 0 <= args["last_n_games"] <= 82:
+        raise ValueError("last_n_games must be 0–82")
+    params = dict.fromkeys("College Conference Country DateFrom Division DraftPick DraftYear GameScope Height Location Outcome PlayerExperience PlayerPosition SeasonSegment StarterBench VsConference VsDivision Weight".split(), "")
+    params.update({"DateTo": _assist_cutoff(args["date_to"]), "LeagueID": "00", "LastNGames": args["last_n_games"], "Month": 0, "OpponentTeamID": 0, "PORound": 0, "PerMode": "Totals", "PlayerOrTeam": "Player", "PtMeasureType": measure, "Season": args["season"], "SeasonType": "Regular Season", "TeamID": _resolve_team(args["team"])[0] if args["team"] else 0})
+    rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/leaguedashptstats", params), required)
+    if args["player"]:
+        q = args["player"].strip().casefold()
+        rows = [r for r in rows if str(r.get("PLAYER_ID")) == q or str(r.get("PLAYER_NAME", "")).casefold() == q]
+    if not rows:
+        raise ValueError("No matching player tracking rows")
+    for row in rows:
+        _assist_ratio(row, "POTENTIAL_AST", "MIN", "POTENTIAL_AST_PER_MINUTE")
+        _assist_ratio(row, "AST", "POTENTIAL_AST", "ASSIST_CONVERSION")
+        _assist_ratio(row, "TOUCHES", "MIN", "TOUCHES_PER_MINUTE")
+        _assist_ratio(row, "PASSES_MADE", "MIN", "PASSES_PER_MINUTE")
+    return f"{len(rows)} {measure} tracking rows (totals)", {"rows": rows, "filters": args, "source": "NBA leaguedashptstats", "per_mode": "Totals"}
+
+
+@mcp.tool(description="Player passing tracking: potential assists, passes, secondary and adjusted assists, conversion and per-minute rates. Historical cutoff inclusive.")
+async def get_passing_tracking(player: str = "", team: str = "", season: str | None = None, last_n_games: int = 0, date_to: str = "") -> list[TextContent]:
+    args = {"player": player, "team": team, "season": season or get_current_season(), "last_n_games": last_n_games, "date_to": date_to}
+    async def impl():
+        return await _assist_tracking("Passing", "POTENTIAL_AST", args)
+    return await _tool_impl("get_passing_tracking", args, impl)
+
+
+@mcp.tool(description="Player touch tracking: touches, possession time, frontcourt touches, seconds and dribbles per touch. Historical cutoff inclusive.")
+async def get_touch_tracking(player: str = "", team: str = "", season: str | None = None, last_n_games: int = 0, date_to: str = "") -> list[TextContent]:
+    args = {"player": player, "team": team, "season": season or get_current_season(), "last_n_games": last_n_games, "date_to": date_to}
+    async def impl():
+        return await _assist_tracking("Possessions", "TOUCHES", args)
+    return await _tool_impl("get_touch_tracking", args, impl)
+
+
+@mcp.tool(description="Passing connections by teammate: passes, assists and recipient shooting splits, with historical cutoff. Player ID and team required.")
+async def get_assist_connections(player_id: int, team: str, season: str | None = None, date_to: str = "", last_n_games: int = 0) -> list[TextContent]:
+    args = {"player_id": player_id, "team": team, "season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
+    async def impl():
+        if player_id <= 0 or not 0 <= last_n_games <= 82:
+            raise ValueError("Invalid player ID or recent-game filter")
+        params = dict.fromkeys("DateFrom GameSegment Location Outcome SeasonSegment VsConference VsDivision".split(), "")
+        params.update({"DateTo": _assist_cutoff(date_to), "PlayerID": player_id, "TeamID": _resolve_team(team)[0], "Season": args["season"], "SeasonType": "Regular Season", "LeagueID": "00", "LastNGames": last_n_games, "Month": 0, "OpponentTeamID": 0, "PerMode": "Totals"})
+        payload = await fetch_nba_data(f"{NBA_STATS_API}/playerdashptpass", params)
+        rows = _assist_rows(payload, "PASS_TO")
+        return f"{len(rows)} passing recipient rows", {"rows": rows, "filters": args, "source": "NBA playerdashptpass", "per_mode": "Totals"}
+    return await _tool_impl("get_assist_connections", args, impl)
+
+
+@mcp.tool(description="Team opponent assists allowed and opponent field goals made, with per-game rates and assisted field goal share. Historical cutoff inclusive.")
+async def get_opponent_assist_profile(team: str = "", season: str | None = None, date_to: str = "", last_n_games: int = 0) -> list[TextContent]:
+    args = {"team": team, "season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
+    async def impl():
+        if not 0 <= last_n_games <= 82:
+            raise ValueError("last_n_games must be 0–82")
+        params = dict.fromkeys("Conference DateFrom Division GameScope GameSegment Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange StarterBench VsConference VsDivision".split(), "")
+        params.update({"DateTo": _assist_cutoff(date_to), "LastNGames": last_n_games, "LeagueID": "00", "MeasureType": "Opponent", "Month": 0, "OpponentTeamID": 0, "PORound": 0, "PaceAdjust": "N", "PerMode": "Totals", "Period": 0, "PlusMinus": "N", "Rank": "N", "Season": args["season"], "SeasonType": "Regular Season", "TeamID": _resolve_team(team)[0] if team else 0})
+        rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/leaguedashteamstats", params), "OPP_AST")
+        if team:
+            tid = _resolve_team(team)[0]
+            rows = [r for r in rows if str(r.get("TEAM_ID")) == str(tid)]
+        if not rows:
+            raise ValueError("No matching opponent rows")
+        for row in rows:
+            _assist_ratio(row, "OPP_AST", "GP", "OPP_AST_PER_GAME")
+            _assist_ratio(row, "OPP_AST", "OPP_FGM", "OPP_ASSISTED_FG_SHARE")
+        return f"{len(rows)} opponent assist profile rows", {"rows": rows, "filters": args, "source": "NBA leaguedashteamstats", "per_mode": "Totals"}
+    return await _tool_impl("get_opponent_assist_profile", args, impl)
+
+
 # ==================== Entrypoints ====================
 
 
