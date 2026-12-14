@@ -2180,6 +2180,71 @@ async def get_opponent_assist_profile(team: str = "", season: str | None = None,
     return await _tool_impl("get_opponent_assist_profile", args, impl)
 
 
+
+# ==================== STIG v1 provisional ====================
+
+@mcp.tool(description="Batch STIG rebound and assist projections from NBA season and recent tracking. Supply slate rows with player, minutes, optional reb_line, ast_line, mkb_reb, mkb_ast, reb_factor, ast_factor. Returns ranked edges and missing data. Provisional, not calibrated.")
+async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10) -> list[TextContent]:
+    import math
+    args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
+    async def impl():
+        if not 1 <= last_n_games <= 30 or not 1 <= len(players) <= 500:
+            raise ValueError("Provide 1–500 slate players and 1–30 recent games")
+        async def tracking(stat, n):
+            if stat == "reb":
+                result = await get_rebound_tracking(season=args["season"], last_n_games=n, date_to=date_to)
+            else:
+                result = await get_passing_tracking(season=args["season"], last_n_games=n, date_to=date_to)
+            payload = json.loads(result[0].text)
+            rows = payload.get("data", {}).get("rows", [])
+            if not rows:
+                raise ValueError(f"Missing {stat} tracking for window {n}")
+            return {str(row["PLAYER_NAME"]).casefold().strip(): row for row in rows}
+        rs, rr, ass, ar = await asyncio.gather(tracking("reb", 0), tracking("reb", last_n_games), tracking("ast", 0), tracking("ast", last_n_games))
+        output = {"reb": [], "ast": [], "missing": [], "version": "1.0-provisional"}
+        for p in players:
+            name = str(p.get("player", "")).strip()
+            key = name.casefold()
+            for stat, base, recent, count, chances in (("reb", rs, rr, "REB", "REB_CHANCES"), ("ast", ass, ar, "AST", "POTENTIAL_AST")):
+                try:
+                    minutes = float(p["minutes"])
+                    factor = float(p.get(stat + "_factor", 1))
+                    if not math.isfinite(minutes) or not 0 < minutes <= 60 or not math.isfinite(factor) or not 0.5 <= factor <= 1.5:
+                        raise ValueError("Invalid minutes or adjustment")
+                    a, b = base[key], recent[key]
+                    def rates(row):
+                        m, c, v = float(row["MIN"]), float(row[chances]), float(row[count])
+                        if not all(math.isfinite(x) for x in (m,c,v)) or m <= 0 or c <= 0 or not 0 <= v <= c:
+                            raise ValueError("Invalid tracking totals")
+                        return c/m, v/c
+                    ca, va = rates(a)
+                    cb, vb = rates(b)
+                    w = min(0.5, float(b["MIN"])/400)
+                    opportunity = (1-w)*ca+w*cb
+                    conversion = (1-w)*va+w*vb
+                    projection = minutes*opportunity*conversion*factor
+                    line = p.get(stat+"_line")
+                    mkb = p.get("mkb_"+stat)
+                    row = {"player": name, "minutes": minutes, "projection": round(projection,3), "line": line, "mkb": mkb, "opportunities_per_minute": round(opportunity,4), "conversion": round(conversion,4), "recent_weight": w, "factor": factor, "factor_supplied": stat+"_factor" in p}
+                    if line is not None:
+                        line = float(line)
+                        if not math.isfinite(line) or line < 0:
+                            raise ValueError("Invalid line")
+                        row["edge"] = round(projection-line,3)
+                    if mkb is not None:
+                        mkb = float(mkb)
+                        if not math.isfinite(mkb) or mkb < 0:
+                            raise ValueError("Invalid MKB projection")
+                        row["vs_mkb"] = round(projection-mkb,3)
+                    output[stat].append(row)
+                except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+                    output["missing"].append({"player": name, "stat": stat, "reason": str(exc)})
+        for stat in ("reb","ast"):
+            output[stat].sort(key=lambda row: row.get("edge", -1e9), reverse=True)
+        return "STIG provisional batch; no calibrated probabilities; supplied minutes and factors required for injury/matchup adjustments", output
+    return await _tool_impl("get_stig_slate_rankings", args, impl)
+
+
 # ==================== Entrypoints ====================
 
 
