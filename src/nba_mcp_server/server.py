@@ -2245,6 +2245,56 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
     return await _tool_impl("get_stig_slate_rankings", args, impl)
 
 
+
+# ==================== STIG three-point tracking ====================
+
+@mcp.tool(description="NBA three-point shooting tracking by catch-and-shoot, pull-up, or defender distance. Totals with inclusive historical cutoff; missing data is reported, not zero.")
+async def get_three_point_tracking(player: str = "", team: str = "", season: str | None = None, last_n_games: int = 0, date_to: str = "", split: str = "Catch and Shoot") -> list[TextContent]:
+    args = {"player": player, "team": team, "season": season or get_current_season(), "last_n_games": last_n_games, "date_to": date_to, "split": split}
+    async def impl():
+        if split not in ("Catch and Shoot", "Pullups", "Closest Defender") or not 0 <= last_n_games <= 82:
+            raise ValueError("Invalid shooting split or game window")
+        params = dict.fromkeys("College Conference Country DateFrom Division DraftPick DraftYear GameScope GeneralRange Height Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange ShotDistRange StarterBench TouchTimeRange DribbleRange VsConference VsDivision Weight CloseDefDistRange".split(), "")
+        params.update({"DateTo": _assist_cutoff(date_to), "LeagueID": "00", "LastNGames": last_n_games, "Month": 0, "OpponentTeamID": 0, "PORound": 0, "PerMode": "Totals", "Season": args["season"], "SeasonType": "Regular Season", "TeamID": _resolve_team(team)[0] if team else 0})
+        ranges = ["0-2 Feet - Very Tight", "2-4 Feet - Tight", "4-6 Feet - Open", "6+ Feet - Wide Open"] if split.startswith("Closest") else [split]
+        groups = {}
+        errors = {}
+        for group in ranges:
+            try:
+                query = dict(params)
+                if split.startswith("Closest"):
+                    query["CloseDefDistRange"] = group
+                    endpoint = "leaguedashplayerptshot"
+                else:
+                    query["GeneralRange"] = group
+                    endpoint = "leaguedashplayerptshot"
+                rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/{endpoint}", query), "FG3A")
+                if player:
+                    q = player.strip().casefold()
+                    rows = [r for r in rows if str(r.get("PLAYER_ID")) == q or str(r.get("PLAYER_NAME", "")).casefold() == q]
+                if not rows:
+                    raise ValueError("No matching shooting rows")
+                for row in rows:
+                    _assist_ratio(row, "FG3M", "FG3A", "THREE_POINT_CONVERSION")
+                groups[group] = rows
+            except Exception as exc:
+                errors[group] = str(exc)
+        if not groups:
+            raise ValueError(f"Shooting tracking unavailable: {errors}")
+        return f"{len(groups)} shooting groups; {len(errors)} unavailable", {"groups": groups, "missing": errors, "filters": args, "source": "NBA leaguedashplayerptshot", "per_mode": "Totals"}
+    return await _tool_impl("get_three_point_tracking", args, impl)
+
+
+@mcp.tool(description="STIG-3PT provisional simulation using supplied pregame minutes, attempts per minute, zone share and efficiencies. Returns projected attempts, makes and 1+ through 7+ probabilities; not calibrated.")
+async def get_stig_three_point_projection(minutes: float, attempts_per_minute: float, corner_share: float, corner_pct: float, above_pct: float, role_multiplier: float = 1.0, pace_multiplier: float = 1.0, defense_multiplier: float = 1.0) -> list[TextContent]:
+    from .stig_3pt import project
+    args = {"minutes": minutes, "attempts_per_minute": attempts_per_minute, "corner_share": corner_share, "corner_pct": corner_pct, "above_pct": above_pct, "role_multiplier": role_multiplier, "pace_multiplier": pace_multiplier, "defense_multiplier": defense_multiplier}
+    async def impl():
+        result = await asyncio.to_thread(project, **args)
+        return "STIG-3PT provisional simulation; supplied inputs, not calibrated", result
+    return await _tool_impl("get_stig_three_point_projection", args, impl)
+
+
 # ==================== Entrypoints ====================
 
 
