@@ -2409,6 +2409,24 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                             adjustments["shot_zones"] = zones
                     except Exception as exc:
                         adjustments["shot_zone_unavailable"] = str(exc)
+                if p.get("opponent") and "shot_zones" in adjustments:
+                    try:
+                        league_z = await _stig_opponent_zones(args["season"], date_to)
+                        opp_z = league_z[str(_resolve_team(str(p["opponent"]))[0])]
+                        factors = {}
+                        for zone, field in (("corner","corner_pct"),("above","above_pct")):
+                            la = sum(z[zone][0] for z in league_z.values())
+                            lm = sum(z[zone][1] for z in league_z.values())
+                            oa, om = opp_z[zone]
+                            if la <= 0 or oa <= 0:
+                                raise ValueError("Empty opponent zone")
+                            delta = max(-.03,min(.03, .25*(om/oa-lm/la)*oa/(oa+300)))
+                            factors[zone] = delta
+                        for zone, field in (("corner","corner_pct"),("above","above_pct")):
+                            p[field] = min(1,max(0,p[field]+factors[zone]))
+                        adjustments["opponent_zone_efficiency"] = {"deltas":factors,"source":"NBA team shot locations","provisional":True}
+                    except Exception as exc:
+                        adjustments["opponent_zone_unavailable"] = str(exc)
                 # Optional externally sourced teammate splits, shrunk toward neutral.
                 if "role_multiplier" not in p and p.get("teammate_off"):
                     off = p["teammate_off"]
@@ -2494,6 +2512,42 @@ async def _stig_zone_profile(pid, season, date_to):
             zones[key][0] += int(r["SHOT_ATTEMPTED_FLAG"])
             zones[key][1] += int(r["SHOT_MADE_FLAG"])
     return zones
+
+
+
+async def _stig_opponent_zones(season, date_to):
+    params = dict.fromkeys("Conference DateFrom Division GameScope GameSegment Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange StarterBench VsConference VsDivision".split(), "")
+    params.update({"DateTo": _assist_cutoff(date_to), "DistanceRange":"By Zone", "MeasureType":"Opponent", "PerMode":"Totals", "LeagueID":"00", "Season":season, "SeasonType":"Regular Season", "LastNGames":0, "Month":0, "OpponentTeamID":0, "PORound":0, "PaceAdjust":"N", "Period":0, "PlusMinus":"N", "Rank":"N", "TeamID":0})
+    raw = await fetch_nba_data(f"{NBA_STATS_API}/leaguedashteamshotlocations", params)
+    sets = raw.get("resultSets", raw.get("resultSet", []))
+    if isinstance(sets, dict):
+        sets = [sets]
+    for block in sets:
+        headers = block.get("headers", [])
+        if not headers or not isinstance(headers[0], dict):
+            continue
+        cats = next(h for h in headers if h.get("name") == "SHOT_CATEGORY")
+        cols = next(h for h in headers if h.get("name") == "columns")["columnNames"]
+        names = cats["columnNames"]
+        skip, span = cats["columnsToSkip"], cats["columnSpan"]
+        if span != 3 or skip != 2 or cols[:2] != ["TEAM_ID","TEAM_NAME"]:
+            raise ValueError("Unexpected zone schema")
+        result = {}
+        for row in block["rowSet"]:
+            z = {}
+            for label, group in (("corner", ["Left Corner 3","Right Corner 3"]), ("above", ["Above the Break 3","Backcourt"])):
+                indexes = [skip+span*names.index(n) for n in group]
+                if any(cols[i:i+3] != ["FGM","FGA","FG_PCT"] for i in indexes):
+                    raise ValueError("Unexpected zone columns")
+                m, a = sum(float(row[i]) for i in indexes), sum(float(row[i+1]) for i in indexes)
+                if not 0 <= m <= a:
+                    raise ValueError("Invalid zone totals")
+                z[label] = [a,m]
+            result[str(row[0])] = z
+        if len(result) < 25:
+            raise ValueError("Incomplete league zone data")
+        return result
+    raise ValueError("Opponent zone dataset unavailable")
 
 
 # ==================== Entrypoints ====================
