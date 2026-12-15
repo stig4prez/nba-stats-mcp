@@ -2392,11 +2392,36 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                         adjustments["opponent_volume"] = {"ratio": ratio, "factor": p["defense_multiplier"], "pace_confounded": True}
                     except (KeyError, ValueError, TypeError, StopIteration, ZeroDivisionError):
                         pass
+                # Injury reports are supplied by the orchestration client, not fetched by this server.
+                injury = p.get("injury_context")
+                if injury:
+                    if not injury.get("source") or not injury.get("as_of"):
+                        raise ValueError("Injury context requires source and timestamp")
+                    status = str(injury.get("status","")).strip().lower()
+                    adjustments["injury_context"] = injury
+                    if status in ("out","out for season"):
+                        output.setdefault("excluded", []).append({"player":name,"reason":"reported out","injury_context":injury})
+                        continue
+                    if status in ("questionable","doubtful","day-to-day"):
+                        adjustments["conditional_on_playing"] = True
                 if "minutes" not in p:
                     p["minutes"] = recent_minutes/rm["games"]
                     adjustments["minutes_source"] = "recent_appearance_average_not_rotation_verified"
                 else:
                     adjustments["minutes_source"] = "caller_supplied_not_rotation_verified"
+                if injury and injury.get("minutes_cap") is not None:
+                    cap = float(injury["minutes_cap"])
+                    if not 0 < cap <= 48:
+                        raise ValueError("Invalid minutes restriction")
+                    p["minutes"] = min(float(p["minutes"]),cap)
+                    adjustments["minutes_cap_applied"] = cap
+                if p.get("rotation_minutes") is not None:
+                    rotation = float(p["rotation_minutes"])
+                    if not 0 < rotation <= 48 or not p.get("rotation_source"):
+                        raise ValueError("Rotation estimate requires valid minutes and source")
+                    p["minutes"] = min(rotation,float(injury["minutes_cap"])) if injury and injury.get("minutes_cap") is not None else rotation
+                    adjustments["minutes_source"] = "externally_supplied_rotation_estimate"
+                    adjustments["rotation_source"] = p["rotation_source"]
                 if not any(k in p for k in ("corner_share","corner_pct","above_pct")):
                     try:
                         zones = await _stig_zone_profile(pid, args["season"], date_to)
