@@ -2666,6 +2666,71 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
         return "Chronological core-only backtest; conditional on appearance; no matchup or injury validation",{"n":n,"mae":mae,"attempt_mae":sum(abs(r["attempts"]-r["actual_attempts"]) for r in records)/n if n else None,"calibration":calibration,"missing":missing,"records":records,"calibrated":False}
     return await _tool_impl("get_stig_three_point_backtest",args,impl)
 
+
+@mcp.tool(description="Walk-forward rebound and assist backtest using historical tracking and box scores. Supply season and target game dates (max 5 per call). Conditional on appearance; neutral matchup factors.")
+async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], season: str = "2025-26") -> list[TextContent]:
+    from datetime import timedelta
+    import math
+    args = {"season":season,"game_dates":game_dates}
+    async def impl():
+        if not 1 <= len(players) <= 30 or not 1 <= len(game_dates) <= 5 or len(set(game_dates)) != len(game_dates):
+            raise ValueError("Provide 1–30 players and 1–5 unique dates")
+        logs, missing, records = {}, [], []
+        for player in dict.fromkeys(players):
+            try:
+                pid = str(_resolve_player(player)[0])
+                params = {"PlayerID":pid,"Season":season,"SeasonType":"Regular Season","DateFrom":"","DateTo":_assist_cutoff(max(game_dates)),"LeagueID":"00"}
+                rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog",params),"GAME_DATE")
+                def mins(r):
+                    v=str(r["MIN"])
+                    if ":" in v:
+                        m,sec=v.split(":")
+                        return float(m)+float(sec)/60
+                    return float(v)
+                logs[player]=sorted([(datetime.strptime(str(r["GAME_DATE"]),"%b %d, %Y").date(),mins(r),float(r["REB"]),float(r["AST"])) for r in rows if mins(r)>0])
+                if len({x[0] for x in logs[player]}) != len(logs[player]):
+                    raise ValueError("Duplicate dates")
+            except Exception as exc:
+                logs.pop(player,None)
+                missing.append({"player":player,"error":str(exc)})
+        for day in sorted(game_dates):
+            target=datetime.strptime(day,"%Y-%m-%d").date()
+            cutoff=(target-timedelta(days=1)).isoformat()
+            eligible=[]
+            contexts={}
+            for player,rows in logs.items():
+                prior=[r for r in rows if r[0]<target]
+                actual=[r for r in rows if r[0]==target]
+                if len(prior)<10 or not actual:
+                    continue
+                recent=prior[-10:]
+                eligible.append({"player":player,"minutes":sum(r[1] for r in recent)/10})
+                contexts[player]=(prior,recent,actual[0])
+            if not eligible:
+                continue
+            try:
+                response=await get_stig_slate_rankings(eligible,season=season,date_to=cutoff,last_n_games=10)
+                payload=json.loads(response[0].text).get("data",{})
+                if not payload:
+                    raise ValueError("Tracking result unavailable")
+                for stat,index in (("reb",2),("ast",3)):
+                    for row in payload.get(stat,[]):
+                        player=row["player"]
+                        prior,recent,actual=contexts[player]
+                        # Empirical historical count distribution is a separate probability baseline.
+                        probs={str(k)+"+":sum(x[index]>=k for x in prior)/len(prior) for k in range(1,16)}
+                        records.append({"player":player,"date":day,"stat":stat,"actual":actual[index],"stig":row["projection"],"season_avg":sum(x[index] for x in prior)/len(prior),"recent_avg":sum(x[index] for x in recent)/10,"historical_probabilities":probs})
+                missing.extend({"date":day,**x} for x in payload.get("missing",[]))
+            except Exception as exc:
+                missing.append({"date":day,"error":str(exc)})
+        metrics={}
+        for stat in ("reb","ast"):
+            group=[r for r in records if r["stat"]==stat]
+            n=len(group)
+            metrics[stat]={"n":n,"mae":{k:sum(abs(r[k]-r["actual"]) for r in group)/n for k in ("stig","season_avg","recent_avg")} if n else {},"historical_probability_baseline_brier":{str(k)+"+":sum((r["historical_probabilities"][str(k)+"+"]-(r["actual"]>=k))**2 for r in group)/n for k in range(1,16)} if n else {}}
+        return "Tracking-based walk-forward REB/AST backtest; neutral factors, conditional on appearance; probability baseline is not STIG calibration",{"metrics":metrics,"records":records,"missing":missing,"calibrated":False}
+    return await _tool_impl("get_stig_reb_ast_backtest",args,impl)
+
 # ==================== Entrypoints ====================
 
 
