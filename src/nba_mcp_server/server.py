@@ -2334,9 +2334,13 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     return attempts, makes, gp
                 aa, am, ag = totals(a)
                 ba, bm, bg = totals(b)
-                # Tracking rows lack minutes; require matched historical minutes.
-                season_minutes = float(p["season_minutes"])
-                recent_minutes = float(p["recent_minutes"])
+                pid = str(next(iter(a.values()))["PLAYER_ID"])
+                if any(str(r["PLAYER_ID"]) != pid for r in list(a.values()) + list(b.values())):
+                    raise ValueError("Tracking player ID mismatch")
+                sm, rm = await asyncio.gather(
+                    _stig_matched_minutes(pid, args["season"], date_to, ag, aa, am, True),
+                    _stig_matched_minutes(pid, args["season"], date_to, bg, ba, bm))
+                season_minutes, recent_minutes = sm["minutes"], rm["minutes"]
                 if min(season_minutes, recent_minutes) <= 0:
                     raise ValueError("Historical minutes must be positive")
                 w = min(0.5, recent_minutes/400)
@@ -2350,7 +2354,7 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
                     pace_multiplier=float(p.get("pace_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
                 row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
-                    "season_distance_splits": a, "recent_distance_splits": b})
+                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm})
                 for field in ("line", "mkb"):
                     if p.get(field) is not None:
                         value = float(p[field])
@@ -2362,8 +2366,41 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
             except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
                 output["missing"].append({"player": name, "reason": str(exc)})
         output["players"].sort(key=lambda r:r.get("vs_line", -1e9), reverse=True)
-        return "STIG-3PT batch; historical minutes must match tracking windows; missing adjustments listed", output
+        return "STIG-3PT batch; historical minutes matched by appearance count and shot totals; missing adjustments listed", output
     return await _tool_impl("get_stig_three_point_slate", args, impl)
+
+
+
+async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=False):
+    params = {"PlayerID": pid, "Season": season, "SeasonType": "Regular Season",
+              "DateFrom": "", "DateTo": _assist_cutoff(date_to), "LeagueID": "00"}
+    rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog", params), "GAME_DATE")
+    def game_date(row):
+        for fmt in ("%b %d, %Y", "%Y-%m-%d", "%m/%d/%Y"):
+            try:
+                return datetime.strptime(str(row["GAME_DATE"]), fmt)
+            except ValueError:
+                pass
+        raise ValueError("Unrecognized game date")
+    def minutes(row):
+        value = str(row["MIN"])
+        if ":" in value:
+            m, sec = value.split(":")
+            return float(m) + float(sec)/60
+        return float(value)
+    cutoff = datetime.strptime(date_to, "%Y-%m-%d") if date_to else datetime.max
+    rows = sorted((r for r in rows if game_date(r) <= cutoff and minutes(r)>0), key=game_date, reverse=True)
+    if gp != int(gp) or not 0 < gp <= len(rows) or (full and gp != len(rows)):
+        raise ValueError("Tracking game count cannot be matched")
+    selected = rows[:int(gp)]
+    ids = [str(r["Game_ID"] if "Game_ID" in r else r["GAME_ID"]) for r in selected]
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate game IDs")
+    if sum(float(r["FG3A"]) for r in selected) != attempts or sum(float(r["FG3M"]) for r in selected) != makes:
+        raise ValueError("Tracking and game log shot totals differ; refusing unmatched minutes")
+    return {"minutes": sum(minutes(r) for r in selected), "games": len(selected),
+            "game_ids": ids, "match_status": "appearance_count_and_shot_totals_match",
+            "exact_tracking_game_ids_available": False}
 
 
 # ==================== Entrypoints ====================
