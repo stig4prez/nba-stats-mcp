@@ -2317,6 +2317,20 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     index.setdefault(key, {})[group] = row
             return index
         base, recent = await asyncio.gather(tracking(0), tracking(last_n_games))
+        async def optional_style(split):
+            try:
+                result = await get_three_point_tracking(season=args["season"], date_to=date_to, split=split)
+                data = json.loads(result[0].text)["data"]
+                return {str(r["PLAYER_ID"]): r for r in data["groups"][split]}
+            except Exception:
+                return {}
+        async def opponent_rows():
+            try:
+                result = await get_opponent_assist_profile(season=args["season"], date_to=date_to)
+                return json.loads(result[0].text)["data"]["rows"]
+            except Exception:
+                return []
+        catch, pull, opponents = await asyncio.gather(optional_style("Catch and Shoot"), optional_style("Pullups"), opponent_rows())
         output = {"players": [], "missing": [], "calibrated": False}
         for p in players:
             name = str(p.get("player", "")).strip()
@@ -2356,6 +2370,33 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 rate = (1-w)*aa/season_minutes + w*ba/recent_minutes
                 # Provisional shrinkage toward 36%; recent sample overlaps season.
                 pct = (1-w)*(am+18)/(aa+50) + w*(bm+18)/(ba+50)
+                p = dict(p)
+                adjustments = {}
+                # Style splits overlap distance splits: use a bounded blend, never add attempts.
+                styles = [x for x in (catch.get(pid), pull.get(pid)) if x is not None]
+                if len(styles) == 2 and source == "tracking_cross_checked":
+                    sa = sum(float(x["FG3A"]) for x in styles)
+                    smade = sum(float(x["FG3M"]) for x in styles)
+                    if 0 < sa <= aa and 0 <= smade <= sa and all(float(x["GP"]) == ag for x in styles):
+                        style_pct = (smade+18)/(sa+50)
+                        pct = .85*pct + .15*style_pct
+                        adjustments["style_efficiency"] = {"attempts": sa, "makes": smade, "weight": .15, "catch": styles[0], "pullup": styles[1]}
+                if "defense_multiplier" not in p and p.get("opponent"):
+                    try:
+                        tid = str(_resolve_team(str(p["opponent"]))[0])
+                        valid = [x for x in opponents if float(x["GP"]) > 0 and float(x["OPP_FG3A"]) > 0]
+                        league = sum(float(x["OPP_FG3A"]) for x in valid)/sum(float(x["GP"]) for x in valid)
+                        opp = next(x for x in valid if str(x["TEAM_ID"]) == tid)
+                        ratio = float(opp["OPP_FG3A"])/float(opp["GP"])/league
+                        p["defense_multiplier"] = min(1.15,max(.85,1+.5*(ratio-1)))
+                        adjustments["opponent_volume"] = {"ratio": ratio, "factor": p["defense_multiplier"], "pace_confounded": True}
+                    except (KeyError, ValueError, TypeError, StopIteration, ZeroDivisionError):
+                        pass
+                if "minutes" not in p:
+                    p["minutes"] = recent_minutes/rm["games"]
+                    adjustments["minutes_source"] = "recent_appearance_average_not_rotation_verified"
+                else:
+                    adjustments["minutes_source"] = "caller_supplied_not_rotation_verified"
                 supplied = ("corner_share", "corner_pct", "above_pct", "role_multiplier", "pace_multiplier", "defense_multiplier")
                 missing = [k for k in supplied if k not in p]
                 row = await asyncio.to_thread(project, minutes=float(p["minutes"]), attempts_per_minute=rate,
@@ -2363,7 +2404,7 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
                     pace_multiplier=float(p.get("pace_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
                 row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
-                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback"})
+                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": len(styles) == 2, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
                 for field in ("line", "mkb"):
                     if p.get(field) is not None:
                         value = float(p[field])
