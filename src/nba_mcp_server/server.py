@@ -2198,19 +2198,27 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
             payload = json.loads(result[0].text)
             rows = payload.get("data", {}).get("rows", [])
             if not rows:
-                raise ValueError(f"Missing {stat} tracking for window {n}")
-            return {str(row["PLAYER_NAME"]).casefold().strip(): row for row in rows}
-        rs, rr, ass, ar = await asyncio.gather(tracking("reb", 0), tracking("reb", last_n_games), tracking("ast", 0), tracking("ast", last_n_games))
+                raise ValueError(f"Missing {stat} tracking for window {n}: {payload.get('error', 'empty rows')}")
+            return {str(row["PLAYER_ID"]): row for row in rows}
+        rs, rr, ass, ar = await asyncio.gather(tracking("reb", 0), tracking("reb", last_n_games), tracking("ast", 0), tracking("ast", last_n_games), return_exceptions=True)
         output = {"reb": [], "ast": [], "missing": [], "version": "1.0-provisional"}
         for p in players:
             name = str(p.get("player", "")).strip()
-            key = name.casefold()
+            try:
+                key = str((await _resolve_player(name))[0])
+            except Exception as exc:
+                output["missing"].append({"player":name,"reason":str(exc)})
+                continue
             for stat, base, recent, count, chances in (("reb", rs, rr, "REB", "REB_CHANCES"), ("ast", ass, ar, "AST", "POTENTIAL_AST")):
                 try:
                     minutes = float(p["minutes"])
                     factor = float(p.get(stat + "_factor", 1))
                     if not math.isfinite(minutes) or not 0 < minutes <= 60 or not math.isfinite(factor) or not 0.5 <= factor <= 1.5:
                         raise ValueError("Invalid minutes or adjustment")
+                    if isinstance(base, Exception):
+                        raise ValueError(str(base))
+                    if isinstance(recent, Exception):
+                        raise ValueError(str(recent))
                     a, b = base[key], recent[key]
                     def rates(row):
                         m, c, v = float(row["MIN"]), float(row[chances]), float(row[count])
@@ -2712,7 +2720,7 @@ async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], s
                 response=await get_stig_slate_rankings(eligible,season=season,date_to=cutoff,last_n_games=10)
                 payload=json.loads(response[0].text).get("data",{})
                 if not payload:
-                    raise ValueError("Tracking result unavailable")
+                    raise ValueError(json.loads(response[0].text).get("error", "Tracking result unavailable"))
                 for stat,index in (("reb",2),("ast",3)):
                     for row in payload.get(stat,[]):
                         player=row["player"]
