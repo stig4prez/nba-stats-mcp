@@ -133,7 +133,9 @@ def _env_float(name: str, default: float) -> float:
 
 
 NBA_MCP_HTTP_TIMEOUT_SECONDS = _env_float("NBA_MCP_HTTP_TIMEOUT_SECONDS", 30.0)
-NBA_MCP_MAX_CONCURRENCY = max(1, _env_int("NBA_MCP_MAX_CONCURRENCY", 8))
+NBA_MCP_MAX_CONCURRENCY = max(1, _env_int("NBA_MCP_MAX_CONCURRENCY", 2))
+NBA_MCP_CACHE_MAX_ENTRIES = max(1, _env_int("NBA_MCP_CACHE_MAX_ENTRIES", 24))
+NBA_MCP_CACHE_MAX_RESPONSE_BYTES = max(0, _env_int("NBA_MCP_CACHE_MAX_RESPONSE_BYTES", 262144))
 NBA_MCP_RETRIES = max(0, _env_int("NBA_MCP_RETRIES", 2))
 NBA_MCP_CACHE_TTL_SECONDS = max(0.0, _env_float("NBA_MCP_CACHE_TTL_SECONDS", 120.0))
 NBA_MCP_LIVE_CACHE_TTL_SECONDS = max(0.0, _env_float("NBA_MCP_LIVE_CACHE_TTL_SECONDS", 5.0))
@@ -196,6 +198,35 @@ class _CacheEntry:
 _cache: dict[str, _CacheEntry] = {}
 _cache_lock: Optional[asyncio.Lock] = None
 _negative_cache: dict[str, float] = {}
+
+
+def _prune_cache() -> None:
+    """Called only while holding the cache lock."""
+    now = time.monotonic()
+    for key in list(_cache):
+        if key != "__player_lookup__" and _cache[key].expires_at <= now:
+            _cache.pop(key, None)
+    for key in list(_negative_cache):
+        if _negative_cache[key] <= now:
+            _negative_cache.pop(key, None)
+    while len(_cache) > NBA_MCP_CACHE_MAX_ENTRIES:
+        key = next((k for k in _cache if k != "__player_lookup__"), None)
+        if key is None:
+            break
+        _cache.pop(key, None)
+    while len(_negative_cache) > NBA_MCP_CACHE_MAX_ENTRIES:
+        _negative_cache.pop(next(iter(_negative_cache)), None)
+
+
+def _memory_log(tool: str, phase: str) -> None:
+    try:
+        import resource
+        with open("/proc/self/status", encoding="utf-8") as status:
+            rss = next(line.split()[1] for line in status if line.startswith("VmRSS:"))
+        logger.warning("MEMORY %s %s rss_mb=%.1f peak_mb=%.1f cache_entries=%d", tool, phase,
+                       int(rss)/1024, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024, len(_cache))
+    except (ImportError, OSError, StopIteration, ValueError):
+        pass
 
 
 def _get_cache_lock() -> asyncio.Lock:
@@ -299,6 +330,7 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
     if ttl > 0:
         now = time.monotonic()
         async with _get_cache_lock():
+            _prune_cache()
             neg_exp = _negative_cache.get(key)
             if neg_exp and neg_exp > now:
                 return None
@@ -320,9 +352,10 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
                 response = await asyncio.to_thread(client.get, url, params=params)
             response.raise_for_status()
             data = response.json()
-            if ttl > 0:
+            if ttl > 0 and len(response.content) <= NBA_MCP_CACHE_MAX_RESPONSE_BYTES:
                 async with _get_cache_lock():
                     _cache[key] = _CacheEntry(expires_at=time.monotonic() + ttl, value=data)
+                    _prune_cache()
             return data
         except httpx.HTTPStatusError as e:
             last_error = e
@@ -347,6 +380,7 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
                 neg_ttl = max(10.0, float(ttl or 0.0))
                 async with _get_cache_lock():
                     _negative_cache[key] = time.monotonic() + neg_ttl
+                    _prune_cache()
                 return None
             logger.error(f"HTTP error fetching {url}: {e}")
             return None
@@ -422,6 +456,7 @@ async def _fetch_player_lookup() -> list[tuple[int, str, int]]:
 
     async with _get_cache_lock():
         _cache[cache_key] = _CacheEntry(expires_at=now + _PLAYER_LOOKUP_TTL, value=entries)
+        _prune_cache()
     return entries
 
 
@@ -575,6 +610,7 @@ def _wrap_tool_result(
 
 async def _tool_impl(tool_name: str, arguments: dict[str, Any], fn) -> list[TextContent]:
     """Execute tool logic, wrap result in JSON envelope, handle errors."""
+    _memory_log(tool_name, "start")
     try:
         result = await fn()
         if isinstance(result, tuple) and len(result) == 2:
@@ -587,6 +623,8 @@ async def _tool_impl(tool_name: str, arguments: dict[str, Any], fn) -> list[Text
         return _wrap_tool_result(
             tool_name=tool_name, arguments=arguments, error=f"{type(e).__name__}: {e}"
         )
+    finally:
+        _memory_log(tool_name, "end")
 
 
 # ==================== Scoreboard Helpers ====================
