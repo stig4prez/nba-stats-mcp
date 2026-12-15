@@ -2184,9 +2184,9 @@ async def get_opponent_assist_profile(team: str = "", season: str | None = None,
 # ==================== STIG v1 provisional ====================
 
 @mcp.tool(description="Batch STIG rebound and assist projections from NBA season and recent tracking. Supply slate rows with player, minutes, optional reb_line, ast_line, mkb_reb, mkb_ast, reb_factor, ast_factor. Returns ranked edges and missing data. Provisional, not calibrated.")
-async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10) -> list[TextContent]:
+async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10, mode: str = "combined") -> list[TextContent]:
     import math
-    args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
+    args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games, "mode": mode}
     async def impl():
         if not 1 <= last_n_games <= 30 or not 1 <= len(players) <= 500:
             raise ValueError("Provide 1–500 slate players and 1–30 recent games")
@@ -2200,7 +2200,13 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
             if not rows:
                 raise ValueError(f"Missing {stat} tracking for window {n}: {payload.get('error', 'empty rows')}")
             return {str(row["PLAYER_ID"]): row for row in rows}
-        rs, rr, ass, ar = await asyncio.gather(tracking("reb", 0), tracking("reb", last_n_games), tracking("ast", 0), tracking("ast", last_n_games), return_exceptions=True)
+        if mode not in ("reb", "ast", "combined"):
+            raise ValueError("Invalid mode")
+        async def selected_tracking(stat, n):
+            if mode not in (stat, "combined") or (n and all(p.get("historical_recent_start") for p in players)):
+                return None
+            return await tracking(stat, n)
+        rs, rr, ass, ar = await asyncio.gather(selected_tracking("reb", 0), selected_tracking("reb", last_n_games), selected_tracking("ast", 0), selected_tracking("ast", last_n_games), return_exceptions=True)
         output = {"reb": [], "ast": [], "missing": [], "version": "1.0-provisional"}
         range_cache = {}
         async def historical_recent(stat, key, p):
@@ -2235,6 +2241,8 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
                 output["missing"].append({"player":name,"reason":str(exc)})
                 continue
             for stat, base, recent, count, chances in (("reb", rs, rr, "REB", "REB_CHANCES"), ("ast", ass, ar, "AST", "POTENTIAL_AST")):
+                if mode not in (stat, "combined"):
+                    continue
                 try:
                     minutes = float(p["minutes"])
                     factor = float(p.get(stat + "_factor", 1))
@@ -2707,11 +2715,13 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
 
 
 @mcp.tool(description="Walk-forward rebound and assist backtest using historical tracking and box scores. Supply season and target game dates (max 5 per call). Conditional on appearance; neutral matchup factors.")
-async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], season: str = "2025-26") -> list[TextContent]:
+async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], season: str = "2025-26", mode: str = "combined") -> list[TextContent]:
     from datetime import timedelta
     import math
-    args = {"season":season,"game_dates":game_dates}
+    args = {"season":season,"game_dates":game_dates,"mode":mode}
     async def impl():
+        if mode not in ("reb", "ast", "combined"):
+            raise ValueError("Invalid mode")
         if not 1 <= len(players) <= 30 or not 1 <= len(game_dates) <= 5 or len(set(game_dates)) != len(game_dates):
             raise ValueError("Provide 1–30 players and 1–5 unique dates")
         logs, missing, records = {}, [], []
@@ -2748,7 +2758,7 @@ async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], s
             if not eligible:
                 continue
             try:
-                response=await get_stig_slate_rankings(eligible,season=season,date_to=cutoff,last_n_games=10)
+                response=await get_stig_slate_rankings(eligible,season=season,date_to=cutoff,last_n_games=10,mode=mode)
                 payload=json.loads(response[0].text).get("data",{})
                 if not payload:
                     raise ValueError(json.loads(response[0].text).get("error", "Tracking result unavailable"))
