@@ -2537,8 +2537,8 @@ async def _stig_opponent_zones(season, date_to):
             z = {}
             for label, group in (("corner", ["Left Corner 3","Right Corner 3"]), ("above", ["Above the Break 3","Backcourt"])):
                 indexes = [skip+span*names.index(n) for n in group]
-                if any(cols[i:i+3] != ["FGM","FGA","FG_PCT"] for i in indexes):
-                    raise ValueError("Unexpected zone columns")
+                if any([str(c).upper().removeprefix("OPP_") for c in cols[i:i+3]] != ["FGM","FGA","FG_PCT"] for i in indexes):
+                    raise ValueError(f"Unexpected zone columns: {[cols[i:i+3] for i in indexes]}")
                 m, a = sum(float(row[i]) for i in indexes), sum(float(row[i+1]) for i in indexes)
                 if not 0 <= m <= a:
                     raise ValueError("Invalid zone totals")
