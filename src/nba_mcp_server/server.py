@@ -2427,6 +2427,12 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                         adjustments["opponent_zone_efficiency"] = {"deltas":factors,"source":"NBA team shot locations","provisional":True}
                     except Exception as exc:
                         adjustments["opponent_zone_unavailable"] = str(exc)
+                if "role_multiplier" not in p and not p.get("teammate_off") and p.get("absent_teammate_id"):
+                    try:
+                        p["teammate_off"] = await _stig_teammate_absence(pid, str(p["absent_teammate_id"]), args["season"], date_to)
+                        adjustments["absence_proxy"] = p["teammate_off"]
+                    except Exception as exc:
+                        adjustments["absence_proxy_unavailable"] = str(exc)
                 # Optional externally sourced teammate splits, shrunk toward neutral.
                 if "role_multiplier" not in p and p.get("teammate_off"):
                     off = p["teammate_off"]
@@ -2549,6 +2555,38 @@ async def _stig_opponent_zones(season, date_to):
         return result
     raise ValueError("Opponent zone dataset unavailable")
 
+
+
+async def _stig_teammate_absence(pid, teammate_id, season, date_to):
+    # Whole-game absence proxy, not possession-level on/off.
+    async def logs(player):
+        params = {"PlayerID": player, "Season": season, "SeasonType": "Regular Season",
+                  "DateFrom": "", "DateTo": _assist_cutoff(date_to), "LeagueID": "00"}
+        return _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog", params), "GAME_DATE")
+    own, other = await asyncio.gather(logs(pid), logs(teammate_id))
+    def gid(r):
+        return str(r.get("Game_ID", r.get("GAME_ID")))
+    def team(r):
+        return str(r["MATCHUP"]).split()[0]
+    def mins(r):
+        v = str(r["MIN"])
+        if ":" in v:
+            m, sec = v.split(":")
+            return float(m)+float(sec)/60
+        return float(v)
+    if not own or not other:
+        raise ValueError("Missing game logs")
+    # Restrict to shared team and overlapping observed date span; trades remain a limitation.
+    teams = {team(r) for r in own} & {team(r) for r in other}
+    if len(teams) != 1 or len({team(r) for r in own}) != 1 or len({team(r) for r in other}) != 1:
+        raise ValueError("Ambiguous team tenure")
+    def dt(r):
+        return datetime.strptime(str(r["GAME_DATE"]).upper(), "%b %d, %Y")
+    start, end = min(map(dt,other)), max(map(dt,other))
+    played = {gid(r) for r in other if mins(r)>0}
+    absent = [r for r in own if start <= dt(r) <= end and gid(r) not in played and mins(r)>0]
+    return {"minutes":sum(map(mins,absent)), "attempts":sum(float(r["FG3A"]) for r in absent),
+            "source":"NBA game logs: whole-game absence proxy", "teammate":str(teammate_id), "games":len(absent)}
 
 # ==================== Entrypoints ====================
 
