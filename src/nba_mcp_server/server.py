@@ -2397,6 +2397,25 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     adjustments["minutes_source"] = "recent_appearance_average_not_rotation_verified"
                 else:
                     adjustments["minutes_source"] = "caller_supplied_not_rotation_verified"
+                if not any(k in p for k in ("corner_share","corner_pct","above_pct")):
+                    try:
+                        zones = await _stig_zone_profile(pid, args["season"], date_to)
+                        ca, cm = zones["corner"]
+                        za, zm = zones["above"]
+                        if ca+za == aa and cm+zm == am and ca+za > 0:
+                            p["corner_share"] = ca/(ca+za)
+                            p["corner_pct"] = (cm+50*pct)/(ca+50)
+                            p["above_pct"] = (zm+50*pct)/(za+50)
+                            adjustments["shot_zones"] = zones
+                    except Exception as exc:
+                        adjustments["shot_zone_unavailable"] = str(exc)
+                # Optional externally sourced teammate splits, shrunk toward neutral.
+                if "role_multiplier" not in p and p.get("teammate_off"):
+                    off = p["teammate_off"]
+                    om, oa = float(off["minutes"]), float(off["attempts"])
+                    if om >= 50 and oa >= 0 and rate > 0 and off.get("source") and off.get("teammate"):
+                        p["role_multiplier"] = min(1.25,max(.75,1+om/(om+300)*(oa/om/rate-1)))
+                        adjustments["teammate_off"] = {"factor":p["role_multiplier"],"source":off["source"],"teammate":off["teammate"],"minutes":om,"caller_supplied":True}
                 supplied = ("corner_share", "corner_pct", "above_pct", "role_multiplier", "pace_multiplier", "defense_multiplier")
                 missing = [k for k in supplied if k not in p]
                 row = await asyncio.to_thread(project, minutes=float(p["minutes"]), attempts_per_minute=rate,
@@ -2455,6 +2474,26 @@ async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=
     return {"minutes": sum(minutes(r) for r in selected), "games": len(selected),
             "game_ids": ids, "attempts": actual_a, "makes": actual_m, "match_status": "box_score_only" if fallback else "appearance_count_and_shot_totals_match",
             "exact_tracking_game_ids_available": False}
+
+
+
+async def _stig_zone_profile(pid, season, date_to):
+    params = {"PlayerID": pid, "TeamID": 0, "Season": season, "SeasonType": "Regular Season",
+              "ContextMeasure": "FGA", "LeagueID": "00", "DateTo": _assist_cutoff(date_to),
+              "DateFrom": "", "GameID": "", "LastNGames": 0, "Month": 0, "OpponentTeamID": 0,
+              "Period": 0, "PORound": 0, "AheadBehind": "", "ClutchTime": "", "ContextFilter": "",
+              "EndPeriod": "", "EndRange": "", "GameSegment": "", "Location": "", "Outcome": "",
+              "PlayerPosition": "", "PointDiff": "", "RangeType": "", "RookieYear": "",
+              "SeasonSegment": "", "StartPeriod": "", "StartRange": "", "VsConference": "", "VsDivision": ""}
+    rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/shotchartdetail", params), "SHOT_ZONE_BASIC")
+    zones = {"corner": [0,0], "above": [0,0]}
+    for r in rows:
+        zone = r["SHOT_ZONE_BASIC"]
+        key = "corner" if zone in ("Left Corner 3","Right Corner 3") else "above" if zone in ("Above the Break 3","Backcourt") else None
+        if key and r.get("SHOT_TYPE") == "3PT Field Goal":
+            zones[key][0] += int(r["SHOT_ATTEMPTED_FLAG"])
+            zones[key][1] += int(r["SHOT_MADE_FLAG"])
+    return zones
 
 
 # ==================== Entrypoints ====================
