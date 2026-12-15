@@ -2624,7 +2624,7 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
         records, missing = [], []
         for player in players:
             try:
-                pid = str(_resolve_player(player)[0])
+                pid = str((await _resolve_player(player))[0])
                 params = {"PlayerID":pid,"Season":season,"SeasonType":"Regular Season","DateFrom":"","DateTo":_assist_cutoff(date_to),"LeagueID":"00"}
                 rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog",params),"GAME_DATE")
                 def dt(r):
@@ -2678,7 +2678,7 @@ async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], s
         logs, missing, records = {}, [], []
         for player in dict.fromkeys(players):
             try:
-                pid = str(_resolve_player(player)[0])
+                pid = str((await _resolve_player(player))[0])
                 params = {"PlayerID":pid,"Season":season,"SeasonType":"Regular Season","DateFrom":"","DateTo":_assist_cutoff(max(game_dates)),"LeagueID":"00"}
                 rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog",params),"GAME_DATE")
                 def mins(r):
