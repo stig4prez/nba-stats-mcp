@@ -2202,6 +2202,31 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
             return {str(row["PLAYER_ID"]): row for row in rows}
         rs, rr, ass, ar = await asyncio.gather(tracking("reb", 0), tracking("reb", last_n_games), tracking("ast", 0), tracking("ast", last_n_games), return_exceptions=True)
         output = {"reb": [], "ast": [], "missing": [], "version": "1.0-provisional"}
+        range_cache = {}
+        async def historical_recent(stat, key, p):
+            start = p.get("historical_recent_start")
+            if not start or not date_to:
+                raise ValueError("No explicit historical recent window supplied")
+            if datetime.strptime(start,"%Y-%m-%d") > datetime.strptime(date_to,"%Y-%m-%d"):
+                raise ValueError("Invalid historical window")
+            cache_key = (stat,start,date_to)
+            if cache_key not in range_cache:
+                params = dict.fromkeys("College Conference Country Division DraftPick DraftYear GameScope Height Location Outcome PlayerExperience PlayerPosition SeasonSegment StarterBench VsConference VsDivision Weight".split(),"")
+                params.update({"DateFrom":_assist_cutoff(start),"DateTo":_assist_cutoff(date_to),"LeagueID":"00","LastNGames":0,"Month":0,"OpponentTeamID":0,"PORound":0,"PerMode":"Totals","PlayerOrTeam":"Player","PtMeasureType":"Rebounding" if stat=="reb" else "Passing","Season":args["season"],"SeasonType":"Regular Season","TeamID":0})
+                field = "REB_CHANCES" if stat=="reb" else "POTENTIAL_AST"
+                for attempt in range(2):
+                    try:
+                        rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/leaguedashptstats",params),field)
+                        range_cache[cache_key] = {str(row["PLAYER_ID"]):row for row in rows}
+                        break
+                    except Exception:
+                        if attempt:
+                            raise
+                        await asyncio.sleep(1)
+            row = range_cache[cache_key][key]
+            if int(row["GP"]) != last_n_games:
+                raise ValueError("Historical tracking game count does not match requested window")
+            return row
         for p in players:
             name = str(p.get("player", "")).strip()
             try:
@@ -2217,9 +2242,15 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
                         raise ValueError("Invalid minutes or adjustment")
                     if isinstance(base, Exception):
                         raise ValueError(str(base))
-                    if isinstance(recent, Exception):
+                    a = base[key]
+                    source = "last_n_games"
+                    if p.get("historical_recent_start"):
+                        b = await historical_recent(stat,key,p)
+                        source = "explicit_date_range"
+                    elif isinstance(recent, Exception):
                         raise ValueError(str(recent))
-                    a, b = base[key], recent[key]
+                    else:
+                        b = recent[key]
                     def rates(row):
                         m, c, v = float(row["MIN"]), float(row[chances]), float(row[count])
                         if not all(math.isfinite(x) for x in (m,c,v)) or m <= 0 or c <= 0 or not 0 <= v <= c:
@@ -2233,7 +2264,7 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
                     projection = minutes*opportunity*conversion*factor
                     line = p.get(stat+"_line")
                     mkb = p.get("mkb_"+stat)
-                    row = {"player": name, "minutes": minutes, "projection": round(projection,3), "line": line, "mkb": mkb, "opportunities_per_minute": round(opportunity,4), "conversion": round(conversion,4), "recent_weight": w, "factor": factor, "factor_supplied": stat+"_factor" in p}
+                    row = {"player": name, "minutes": minutes, "projection": round(projection,3), "line": line, "mkb": mkb, "opportunities_per_minute": round(opportunity,4), "conversion": round(conversion,4), "recent_weight": w, "factor": factor, "factor_supplied": stat+"_factor" in p, "recent_tracking_source":source}
                     if line is not None:
                         line = float(line)
                         if not math.isfinite(line) or line < 0:
@@ -2245,7 +2276,7 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
                             raise ValueError("Invalid MKB projection")
                         row["vs_mkb"] = round(projection-mkb,3)
                     output[stat].append(row)
-                except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+                except Exception as exc:
                     output["missing"].append({"player": name, "stat": stat, "reason": str(exc)})
         for stat in ("reb","ast"):
             output[stat].sort(key=lambda row: row.get("edge", -1e9), reverse=True)
@@ -2712,7 +2743,7 @@ async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], s
                 if len(prior)<10 or not actual:
                     continue
                 recent=prior[-10:]
-                eligible.append({"player":player,"minutes":sum(r[1] for r in recent)/10})
+                eligible.append({"player":player,"minutes":sum(r[1] for r in recent)/10,"historical_recent_start":recent[0][0].isoformat()})
                 contexts[player]=(prior,recent,actual[0])
             if not eligible:
                 continue
