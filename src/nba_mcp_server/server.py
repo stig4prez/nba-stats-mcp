@@ -2613,6 +2613,59 @@ async def _stig_teammate_absence(pid, teammate_id, season, date_to):
     return {"minutes":sum(map(mins,absent)), "attempts":sum(float(r["FG3A"]) for r in absent),
             "source":"NBA game logs: whole-game absence proxy", "teammate":str(teammate_id), "games":len(absent)}
 
+
+@mcp.tool(description="Chronological STIG-3PT core backtest using historical box scores only; compares season and recent averages, reports MAE and Brier scores. Does not validate matchup adjustments.")
+async def get_stig_three_point_backtest(players: list[str], season: str = "2025-26", date_to: str = "") -> list[TextContent]:
+    from .stig_3pt import project
+    args = {"season":season,"date_to":date_to}
+    async def impl():
+        if not 1 <= len(players) <= 30:
+            raise ValueError("Provide 1–30 players")
+        records, missing = [], []
+        for player in players:
+            try:
+                pid = str(_resolve_player(player)[0])
+                params = {"PlayerID":pid,"Season":season,"SeasonType":"Regular Season","DateFrom":"","DateTo":_assist_cutoff(date_to),"LeagueID":"00"}
+                rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog",params),"GAME_DATE")
+                def dt(r):
+                    return datetime.strptime(str(r["GAME_DATE"]),"%b %d, %Y")
+                def mins(r):
+                    v = str(r["MIN"])
+                    if ":" in v:
+                        m, sec = v.split(":")
+                        return float(m)+float(sec)/60
+                    return float(v)
+                rows = sorted([r for r in rows if mins(r)>0 and (not date_to or dt(r)<=datetime.strptime(date_to,"%Y-%m-%d"))],key=dt)
+                if len({dt(r) for r in rows}) != len(rows):
+                    raise ValueError("Duplicate game dates")
+                for i in range(10,len(rows)):
+                    h, recent, target = rows[:i],rows[max(0,i-10):i],rows[i]
+                    def sums(rs):
+                        return sum(map(mins,rs)),sum(float(x["FG3A"]) for x in rs),sum(float(x["FG3M"]) for x in rs)
+                    sm,sa,sg=sums(h)
+                    rm,ra,rg=sums(recent)
+                    w=min(.5,rm/400)
+                    rate=(1-w)*sa/sm+w*ra/rm
+                    pct=(1-w)*(sg+18)/(sa+50)+w*(rg+18)/(ra+50)
+                    pred=await asyncio.to_thread(project, min(48,rm/len(recent)),rate,0,pct,pct,simulations=2000)
+                    records.append({"player":player,"date":dt(target).isoformat()[:10],"actual":float(target["FG3M"]),"actual_attempts":float(target["FG3A"]),"stig":pred["makes"],"attempts":pred["attempts"],"season_avg":sg/len(h),"recent_avg":rg/len(recent),"probabilities":pred["probabilities"]})
+            except Exception as exc:
+                missing.append({"player":player,"error":str(exc)})
+        n=len(records)
+        mae={k:sum(abs(r[k]-r["actual"]) for r in records)/n for k in ("stig","season_avg","recent_avg")} if n else {}
+        calibration={}
+        for k in range(1,8):
+            key=str(k)+"+"
+            bins=[]
+            for b in range(5):
+                group=[r for r in records if min(4,int(r["probabilities"][key]*5))==b]
+                if group:
+                    bins.append({"n":len(group),"mean_probability":sum(r["probabilities"][key] for r in group)/len(group),"observed":sum(r["actual"]>=k for r in group)/len(group)})
+            if n:
+                calibration[key]={"brier":sum((r["probabilities"][key]-(r["actual"]>=k))**2 for r in records)/n,"bins":bins}
+        return "Chronological core-only backtest; conditional on appearance; no matchup or injury validation",{"n":n,"mae":mae,"attempt_mae":sum(abs(r["attempts"]-r["actual_attempts"]) for r in records)/n if n else None,"calibration":calibration,"missing":missing,"records":records,"calibrated":False}
+    return await _tool_impl("get_stig_three_point_backtest",args,impl)
+
 # ==================== Entrypoints ====================
 
 
