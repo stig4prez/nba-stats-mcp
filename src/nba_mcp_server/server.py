@@ -2295,6 +2295,77 @@ async def get_stig_three_point_projection(minutes: float, attempts_per_minute: f
     return await _tool_impl("get_stig_three_point_projection", args, impl)
 
 
+
+@mcp.tool(description="Batch STIG-3PT projections using season and recent defender-distance tracking, supplied projected minutes and optional zone, opponent and role inputs. Uncalibrated; missing inputs explicitly reported.")
+async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10) -> list[TextContent]:
+    from .stig_3pt import project
+    import math
+    args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
+    async def impl():
+        if not 1 <= len(players) <= 100 or not 1 <= last_n_games <= 30:
+            raise ValueError("Provide 1–100 players and 1–30 recent games")
+        async def tracking(n):
+            result = await get_three_point_tracking(season=args["season"], date_to=date_to, last_n_games=n, split="Closest Defender")
+            data = json.loads(result[0].text).get("data", {})
+            groups = data.get("groups", {})
+            if len(groups) != 4 or data.get("missing"):
+                raise ValueError("Incomplete defender-distance tracking")
+            index = {}
+            for group, rows in groups.items():
+                for row in rows:
+                    key = str(row["PLAYER_NAME"]).strip().casefold()
+                    index.setdefault(key, {})[group] = row
+            return index
+        base, recent = await asyncio.gather(tracking(0), tracking(last_n_games))
+        output = {"players": [], "missing": [], "calibrated": False}
+        for p in players:
+            name = str(p.get("player", "")).strip()
+            try:
+                key = name.casefold()
+                a, b = base[key], recent[key]
+                def totals(groups):
+                    if len(groups) != 4:
+                        raise ValueError("Incomplete player distance splits")
+                    attempts = sum(float(r["FG3A"]) for r in groups.values())
+                    makes = sum(float(r["FG3M"]) for r in groups.values())
+                    gp = max(float(r["GP"]) for r in groups.values())
+                    if gp <= 0 or not 0 <= makes <= attempts:
+                        raise ValueError("Invalid tracking totals")
+                    return attempts, makes, gp
+                aa, am, ag = totals(a)
+                ba, bm, bg = totals(b)
+                # Tracking rows lack minutes; require matched historical minutes.
+                season_minutes = float(p["season_minutes"])
+                recent_minutes = float(p["recent_minutes"])
+                if min(season_minutes, recent_minutes) <= 0:
+                    raise ValueError("Historical minutes must be positive")
+                w = min(0.5, recent_minutes/400)
+                rate = (1-w)*aa/season_minutes + w*ba/recent_minutes
+                # Provisional shrinkage toward 36%; recent sample overlaps season.
+                pct = (1-w)*(am+18)/(aa+50) + w*(bm+18)/(ba+50)
+                supplied = ("corner_share", "corner_pct", "above_pct", "role_multiplier", "pace_multiplier", "defense_multiplier")
+                missing = [k for k in supplied if k not in p]
+                row = await asyncio.to_thread(project, minutes=float(p["minutes"]), attempts_per_minute=rate,
+                    corner_share=float(p.get("corner_share", 0.0)), corner_pct=float(p.get("corner_pct", pct)),
+                    above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
+                    pace_multiplier=float(p.get("pace_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
+                row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
+                    "season_distance_splits": a, "recent_distance_splits": b})
+                for field in ("line", "mkb"):
+                    if p.get(field) is not None:
+                        value = float(p[field])
+                        if not math.isfinite(value) or value < 0:
+                            raise ValueError("Invalid comparison value")
+                        row[field] = value
+                        row["vs_"+field] = row["makes"]-value
+                output["players"].append(row)
+            except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+                output["missing"].append({"player": name, "reason": str(exc)})
+        output["players"].sort(key=lambda r:r.get("vs_line", -1e9), reverse=True)
+        return "STIG-3PT batch; historical minutes must match tracking windows; missing adjustments listed", output
+    return await _tool_impl("get_stig_three_point_slate", args, impl)
+
+
 # ==================== Entrypoints ====================
 
 
