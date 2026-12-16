@@ -2223,6 +2223,8 @@ async def get_opponent_assist_profile(team: str = "", season: str | None = None,
 
 @mcp.tool(description="Batch STIG rebound and assist projections from NBA season and recent tracking. Supply slate rows with player, minutes, optional reb_line, ast_line, mkb_reb, mkb_ast, reb_factor, ast_factor. Returns ranked edges and missing data. Provisional, not calibrated.")
 async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10, mode: str = "combined") -> list[TextContent]:
+    if date_to and "/" in date_to:
+        date_to = datetime.strptime(date_to, "%m/%d/%Y").strftime("%Y-%m-%d")
     import math
     args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games, "mode": mode}
     async def impl():
@@ -2244,7 +2246,12 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
             if mode not in (stat, "combined") or (n and all(p.get("historical_recent_start") for p in players)):
                 return None
             return await tracking(stat, n)
-        rs, rr, ass, ar = await asyncio.gather(selected_tracking("reb", 0), selected_tracking("reb", last_n_games), selected_tracking("ast", 0), selected_tracking("ast", last_n_games), return_exceptions=True)
+        async def safe_tracking(stat, n):
+            try:
+                return await selected_tracking(stat, n)
+            except Exception as exc:
+                return exc
+        rs, rr, ass, ar = [await safe_tracking(stat, n) for stat, n in (("reb", 0), ("reb", last_n_games), ("ast", 0), ("ast", last_n_games))]
         output = {"reb": [], "ast": [], "missing": [], "version": "1.0-provisional"}
         range_cache = {}
         async def historical_recent(stat, key, p):
@@ -2383,6 +2390,8 @@ async def get_stig_three_point_projection(minutes: float, attempts_per_minute: f
 
 @mcp.tool(description="Batch STIG-3PT projections using season and recent defender-distance tracking, supplied projected minutes and optional zone, opponent and role inputs. Uncalibrated; missing inputs explicitly reported.")
 async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10) -> list[TextContent]:
+    if date_to and "/" in date_to:
+        date_to = datetime.strptime(date_to, "%m/%d/%Y").strftime("%Y-%m-%d")
     from .stig_3pt import project
     import math
     args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
@@ -2394,14 +2403,19 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
             data = json.loads(result[0].text).get("data", {})
             groups = data.get("groups", {})
             if len(groups) != 4 or data.get("missing"):
-                raise ValueError("Incomplete defender-distance tracking")
+                return {}
             index = {}
             for group, rows in groups.items():
                 for row in rows:
                     key = str(row["PLAYER_NAME"]).strip().casefold()
                     index.setdefault(key, {})[group] = row
             return index
-        base, recent = await asyncio.gather(tracking(0), tracking(last_n_games))
+        async def safe_tracking(n):
+            try:
+                return await tracking(n)
+            except Exception:
+                return {}
+        base, recent = await safe_tracking(0), await safe_tracking(last_n_games)
         async def optional_style(split):
             try:
                 result = await get_three_point_tracking(season=args["season"], date_to=date_to, split=split)
@@ -2415,13 +2429,15 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 return json.loads(result[0].text)["data"]["rows"]
             except Exception:
                 return []
-        catch, pull, opponents = await asyncio.gather(optional_style("Catch and Shoot"), optional_style("Pullups"), opponent_rows())
+        catch = await optional_style("Catch and Shoot") if base and recent else {}
+        pull = await optional_style("Pullups") if base and recent else {}
+        opponents = await opponent_rows() if any(p.get("opponent") for p in players) else []
         output = {"players": [], "missing": [], "calibrated": False}
         for p in players:
             name = str(p.get("player", "")).strip()
             try:
                 key = name.casefold()
-                a, b = base[key], recent[key]
+                a, b = base.get(key, {}), recent.get(key, {})
                 def totals(groups):
                     if len(groups) != 4:
                         raise ValueError("Incomplete player distance splits")
@@ -2431,23 +2447,22 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     if gp <= 0 or not 0 <= makes <= attempts:
                         raise ValueError("Invalid tracking totals")
                     return attempts, makes, gp
-                aa, am, ag = totals(a)
-                ba, bm, bg = totals(b)
-                pid = str(next(iter(a.values()))["PLAYER_ID"])
-                if any(str(r["PLAYER_ID"]) != pid for r in list(a.values()) + list(b.values())):
-                    raise ValueError("Tracking player ID mismatch")
                 source = "tracking_cross_checked"
                 try:
-                    sm, rm = await asyncio.gather(
-                        _stig_matched_minutes(pid, args["season"], date_to, ag, aa, am, True),
-                        _stig_matched_minutes(pid, args["season"], date_to, bg, ba, bm))
-                except ValueError as exc:
+                    aa, am, ag = totals(a)
+                    ba, bm, bg = totals(b)
+                    pid = str(next(iter(a.values()))["PLAYER_ID"])
+                    if any(str(r["PLAYER_ID"]) != pid for r in list(a.values()) + list(b.values())):
+                        raise ValueError("Tracking player ID mismatch")
+                    sm = await _stig_matched_minutes(pid, args["season"], date_to, ag, aa, am, True)
+                    rm = await _stig_matched_minutes(pid, args["season"], date_to, bg, ba, bm)
+                except (ValueError, KeyError, TypeError, StopIteration):
                     source = "box_score_fallback"
-                    sm, rm = await asyncio.gather(
-                        _stig_matched_minutes(pid, args["season"], date_to, ag, aa, am, True, fallback=True),
-                        _stig_matched_minutes(pid, args["season"], date_to, bg, ba, bm, fallback=True))
-                    aa, am = sm["attempts"], sm["makes"]
-                    ba, bm = rm["attempts"], rm["makes"]
+                    pid = str((await _resolve_player(name))[0])
+                    sm = await _stig_matched_minutes(pid, args["season"], date_to, None, 0, 0, True, fallback=True)
+                    rm = await _stig_matched_minutes(pid, args["season"], date_to, min(last_n_games, sm["games"]), 0, 0, fallback=True)
+                    aa, am, ag = sm["attempts"], sm["makes"], sm["games"]
+                    ba, bm, bg = rm["attempts"], rm["makes"], rm["games"]
                 season_minutes, recent_minutes = sm["minutes"], rm["minutes"]
                 if min(season_minutes, recent_minutes) <= 0:
                     raise ValueError("Historical minutes must be positive")
@@ -2593,6 +2608,8 @@ async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=
         return float(value)
     cutoff = datetime.strptime(date_to, "%Y-%m-%d") if date_to else datetime.max
     rows = sorted((r for r in rows if game_date(r) <= cutoff and minutes(r)>0), key=game_date, reverse=True)
+    if fallback and full and gp is None:
+        gp = len(rows)
     if gp != int(gp) or not 0 < gp <= len(rows) or (full and gp != len(rows)):
         raise ValueError("Tracking game count cannot be matched")
     selected = rows[:int(gp)]
