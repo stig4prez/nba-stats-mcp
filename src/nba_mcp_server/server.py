@@ -21,6 +21,9 @@ Response shape (always JSON string in TextContent.text):
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hashlib
+import sqlite3
 import difflib
 import json
 import logging
@@ -132,11 +135,11 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-NBA_MCP_HTTP_TIMEOUT_SECONDS = _env_float("NBA_MCP_HTTP_TIMEOUT_SECONDS", 30.0)
+NBA_MCP_HTTP_TIMEOUT_SECONDS = _env_float("NBA_MCP_HTTP_TIMEOUT_SECONDS", 8.0)
 NBA_MCP_MAX_CONCURRENCY = max(1, _env_int("NBA_MCP_MAX_CONCURRENCY", 2))
 NBA_MCP_CACHE_MAX_ENTRIES = max(1, _env_int("NBA_MCP_CACHE_MAX_ENTRIES", 24))
 NBA_MCP_CACHE_MAX_RESPONSE_BYTES = max(0, _env_int("NBA_MCP_CACHE_MAX_RESPONSE_BYTES", 262144))
-NBA_MCP_RETRIES = max(0, _env_int("NBA_MCP_RETRIES", 2))
+NBA_MCP_RETRIES = max(0, _env_int("NBA_MCP_RETRIES", 1))
 NBA_MCP_CACHE_TTL_SECONDS = max(0.0, _env_float("NBA_MCP_CACHE_TTL_SECONDS", 120.0))
 NBA_MCP_LIVE_CACHE_TTL_SECONDS = max(0.0, _env_float("NBA_MCP_LIVE_CACHE_TTL_SECONDS", 5.0))
 
@@ -323,7 +326,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[dict]:
+async def _fetch_nba_data_original(url: str, params: Optional[dict] = None) -> Optional[dict]:
     ttl = _cache_ttl_for_url(url)
     key = _cache_key(url, params)
 
@@ -402,6 +405,70 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
 
     logger.error(f"Failed fetching {url} after retries: {last_error}")
     return None
+
+ 
+# STIG upstream resilience: exact-query disk cache, bounded and opt-in stale fallback.
+_stig_sources = contextvars.ContextVar("stig_sources", default=None)
+_stig_breaker_until = 0.0
+_stig_gate = asyncio.Lock()
+_STIG_CACHE_PATH = os.getenv("STIG_CACHE_PATH", "/tmp/stig-nba-cache.sqlite3")
+_STIG_FRESH = max(0, _env_int("STIG_CACHE_FRESH_SECONDS", 900))
+_STIG_STALE = max(0, _env_int("STIG_CACHE_STALE_SECONDS", 86400))
+_STIG_COOLDOWN = max(10, _env_int("STIG_BREAKER_SECONDS", 120))
+
+
+def _stig_disk(key, value=None):
+    try:
+        with sqlite3.connect(_STIG_CACHE_PATH, timeout=2) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, ts REAL, body TEXT)")
+            if value is None:
+                row = db.execute("SELECT ts, body FROM responses WHERE key=?", (key,)).fetchone()
+                if row and 0 <= time.time()-row[0] <= _STIG_STALE:
+                    return row[0], json.loads(row[1])
+                return None
+            body = json.dumps(value, separators=(",", ":"))
+            if len(body.encode("utf-8")) > 8 * 1024 * 1024:
+                return None
+            db.execute("INSERT OR REPLACE INTO responses VALUES (?,?,?)", (key,time.time(),body))
+            db.execute("DELETE FROM responses WHERE ts < ?", (time.time()-_STIG_STALE,))
+            db.execute("DELETE FROM responses WHERE key IN (SELECT key FROM responses ORDER BY ts DESC LIMIT -1 OFFSET 64)")
+    except (OSError, sqlite3.Error, ValueError) as e:
+        logger.warning("STIG disk cache unavailable: %s", e)
+    return None
+
+
+async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[dict]:
+    global _stig_breaker_until
+    if not url.startswith(NBA_STATS_API + "/"):
+        return await _fetch_nba_data_original(url, params)
+    key = hashlib.sha256(_cache_key(url, params).encode()).hexdigest()
+    sources = _stig_sources.get()
+    def record(kind, ts=None):
+        if sources is not None:
+            sources.append({"endpoint": url.rsplit("/",1)[-1], "source": kind,
+                            "age_seconds": None if ts is None else round(max(0,time.time()-ts))})
+    async with _stig_gate:
+        cached = await asyncio.to_thread(_stig_disk, key)
+        if cached and time.time()-cached[0] <= _STIG_FRESH:
+            record("disk_cache", cached[0])
+            return cached[1]
+        if time.monotonic() >= _stig_breaker_until:
+            try:
+                data = await asyncio.wait_for(_fetch_nba_data_original(url, params), timeout=18)
+            except asyncio.TimeoutError:
+                data = None
+            if isinstance(data, dict) and data:
+                _stig_breaker_until = 0.0
+                await asyncio.to_thread(_stig_disk, key, data)
+                record("nba_response_or_memory_cache")
+                return data
+            _stig_breaker_until = time.monotonic()+_STIG_COOLDOWN
+            logger.warning("STIG upstream circuit open for %ss", _STIG_COOLDOWN)
+        if cached and os.getenv("STIG_ALLOW_STALE", "0") == "1":
+            record("stale_disk_cache", cached[0])
+            return cached[1]
+        record("unavailable")
+        return None
 
 
 async def clear_cache() -> None:
@@ -594,6 +661,9 @@ def _wrap_tool_result(
         "tool_name": tool_name,
         "arguments": arguments if isinstance(arguments, dict) else {},
     }
+    sources = _stig_sources.get()
+    if sources:
+        payload["data_sources"] = sources
     if error:
         payload["error"] = error
     if text is not None:
@@ -611,6 +681,7 @@ def _wrap_tool_result(
 async def _tool_impl(tool_name: str, arguments: dict[str, Any], fn) -> list[TextContent]:
     """Execute tool logic, wrap result in JSON envelope, handle errors."""
     _memory_log(tool_name, "start")
+    token = _stig_sources.set([])
     try:
         result = await fn()
         if isinstance(result, tuple) and len(result) == 2:
@@ -624,6 +695,7 @@ async def _tool_impl(tool_name: str, arguments: dict[str, Any], fn) -> list[Text
             tool_name=tool_name, arguments=arguments, error=f"{type(e).__name__}: {e}"
         )
     finally:
+        _stig_sources.reset(token)
         _memory_log(tool_name, "end")
 
 
