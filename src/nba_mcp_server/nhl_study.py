@@ -70,7 +70,11 @@ def grade(rows, records, settlements):
         player = records.get(nhl_results.normalize(r["playerName"] or ""))
         if (r["outcomeName"] or "").casefold() != "yes":
             excluded["nonYes"] += 1
-        elif not player or len(matches[player["nhlPlayerId"]]) != 1:
+        elif (
+            not player
+            or r["nhlPlayerId"] != player["nhlPlayerId"]
+            or len(matches[player["nhlPlayerId"]]) != 1
+        ):
             excluded["unmatched"] += 1
         elif not player["played"]:
             excluded["noIceTime"] += 1

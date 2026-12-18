@@ -138,8 +138,39 @@ def response_shape(payload):
     return describe(payload, 10)
 
 
-def directory(data):
+def directory(data, *, include_participants=False):
     """Accept explicit player IDs only. Never infer IDs from list positions or teams."""
+    if isinstance(data, dict) and "participants" in data:
+        participants = data["participants"]
+        if not isinstance(participants, dict):
+            raise ValueError
+        memberships = defaultdict(set)
+        pairs = []
+        for team_id, participant in participants.items():
+            players = participant.get("players") if isinstance(participant, dict) else None
+            if not isinstance(players, list):
+                continue
+            for player in players:
+                if not isinstance(player, dict):
+                    continue
+                pid, name = player.get("playerId"), player.get("playerName")
+                if type(pid) not in (int, str) or not str(pid).isdecimal() or int(pid) <= 0:
+                    continue
+                if not isinstance(name, str) or not normalize(name):
+                    continue
+                pid = str(pid)
+                pairs.append((pid, name))
+                memberships[pid].add(str(team_id))
+        # The same player may appear on several rosters. Keep every membership
+        # for fixture-specific matching, but never pick between conflicting names.
+        names = _unique(pairs)
+        if include_participants:
+            return {
+                pid: {"name": name, "participantIds": sorted(memberships[pid])}
+                for pid, name in names.items()
+            }
+        return names
+
     if isinstance(data, dict) and "players" in data:
         data = data["players"]
     if isinstance(data, list):

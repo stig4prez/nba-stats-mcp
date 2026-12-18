@@ -90,6 +90,7 @@ async def test_diagnostic(api):
         bookmaker="fanduel",
         playerId="73",
         playerName=None,
+        participantId=None,
         teamName=None,
         nhlPlayerId=None,
         marketId="152401",
