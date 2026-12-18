@@ -39,7 +39,7 @@ from typing import Any, Optional
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import TextContent, ToolAnnotations
-from nba_mcp_server import nhl, oddspapi
+from nba_mcp_server import nhl, nhl_study, oddspapi
 
 # Configure logging
 log_level = os.getenv("NBA_MCP_LOG_LEVEL", "WARNING").upper()
@@ -823,6 +823,20 @@ async def _nhl_result(name, operation, *args) -> list[TextContent]:
     data = await nhl.run(operation, *args)
     return _wrap_tool_result(
         tool_name=name, arguments={}, text=f"NHL research status: {data['status']}", data=data,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def run_nhl_historical_study(
+    start_date: Optional[str] = None, game_count: int = 1, fixture_id: Optional[str] = None,
+) -> list[TextContent]:
+    """Paper-only anytime scorer calibration for Fanatics, FanDuel and DraftKings.
+    Supply a fixture_id for one game or a UTC start_date (YYYY-MM-DD) for 1, 10, 50
+    or 100 completed games. Large batches take several minutes and use discovery,
+    player lookup and settlement quota. Only confirmed Yes outcomes are scored.
+    """
+    return await _nhl_result(
+        "run_nhl_historical_study", nhl_study.study, start_date, game_count, fixture_id,
     )
 
 

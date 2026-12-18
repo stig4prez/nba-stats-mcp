@@ -32,6 +32,7 @@ _transport = nhl._fetch
 @pytest.fixture(autouse=True)
 def api(monkeypatch):
     monkeypatch.setenv("ODDSPAPI_API_KEY", "private-test-token")
+    monkeypatch.setattr(nhl, "_identity_cache", nhl.OrderedDict())
     monkeypatch.setattr(nhl, "_cache", nhl.OrderedDict())
     monkeypatch.setattr(nhl, "_next_call", {})
     rows = [
@@ -57,6 +58,7 @@ def api(monkeypatch):
             GAME,
         ],
         "fixture": GAME,
+        "odds": {"fixtureId": "id123", "bookmakerOdds": {}},
         "markets": [
             MARKET,
             dict(MARKET, sportId=10),
@@ -86,6 +88,9 @@ async def test_diagnostic(api):
     assert data["observations"][0] == dict(
         bookmaker="fanduel",
         playerId="73",
+        playerName=None,
+        teamName=None,
+        nhlPlayerId=None,
         marketId="152401",
         outcomeId="1",
         outcomeName="Yes",
@@ -104,13 +109,13 @@ async def test_diagnostic(api):
     assert coverage["fanatics"]["marketIds"] == ["152401"]
     assert coverage["fanatics"]["observationCount"] == 0
     assert not coverage["draftkings"]["returned"]
-    assert api.call_count == 3
+    assert api.call_count == 4
     assert api.call_args_list[0].args[1] == {
         **nhl.LEAGUE,
         "from": "2026-04-01T00:00:00Z",
         "to": "2026-04-08T00:00:00Z",
     }
-    assert api.call_args.args[1] == {
+    assert api.call_args_list[2].args[1] == {
         "fixtureId": "id123",
         "bookmakers": "draftkings,fanatics,fanduel",
     }
@@ -143,16 +148,16 @@ def test_cache_and_cooldown(api, monkeypatch):
     monkeypatch.setattr(nhl, "time", clock)
     nhl.historical("secret", "id123", None)
     nhl.historical("secret", "id123", list(reversed(nhl.BOOKS)))
-    assert api.call_count == 3
+    assert api.call_count == 4
     clock.sleep.assert_not_called()
     nhl.historical("secret", "id123", ["fanatics"])
     clock.sleep.assert_called_once_with(5)
     clock.monotonic.return_value = 20
     nhl.historical("different", "id123", None)
-    assert api.call_count == 7
+    assert api.call_count == 9
     clock.monotonic.return_value = 300000
     nhl.historical("secret", "id123", None)
-    assert api.call_count == 10
+    assert api.call_count == 13
 
 
 @pytest.mark.asyncio
