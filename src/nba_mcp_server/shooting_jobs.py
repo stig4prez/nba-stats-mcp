@@ -32,12 +32,25 @@ def connect():
             run INTEGER PRIMARY KEY, day TEXT, archived REAL, snapshot TEXT);
         CREATE TABLE IF NOT EXISTS archived_rows(
             run INTEGER, position INTEGER, result TEXT, PRIMARY KEY(run,position));
+        CREATE TABLE IF NOT EXISTS shooting_backups(
+            id INTEGER PRIMARY KEY, day TEXT NOT NULL, payload TEXT,
+            due REAL DEFAULT 0, digest TEXT);
         CREATE TABLE IF NOT EXISTS shooting_worker(
             id INTEGER PRIMARY KEY, heartbeat REAL);
         CREATE TABLE IF NOT EXISTS shooting_rows(
             day TEXT, position INTEGER, result TEXT, PRIMARY KEY(day, position));
     """)
     return db
+
+
+def enqueue_backup(db, day):
+    """Capture this run in the completion transaction before any refresh can archive it."""
+    from .shooting_backups import read
+
+    db.execute(
+        "INSERT INTO shooting_backups(day,payload) VALUES(?,?)",
+        (day, json.dumps(read(db, day))),
+    )
 
 
 def diagnostics(db):
@@ -292,10 +305,13 @@ async def process(db, job):
                        WHERE day=?""",
                 (start + len(batch), start + len(batch), day),
             )
+            if start + len(batch) == len(players):
+                enqueue_backup(db, day)
         logger.info("STIG checkpoint %s %s/%s", day, start + len(batch), len(players))
     if not players:
         with db:
             db.execute("UPDATE shooting_jobs SET state='completed',error=NULL WHERE day=?", (day,))
+            enqueue_backup(db, day)
     logger.info("STIG completed %s", day)
 
 

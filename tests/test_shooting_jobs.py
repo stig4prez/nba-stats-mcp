@@ -123,6 +123,12 @@ async def test_refresh_archive(queue):
     (run,) = new["archived_runs"]
     result = await server.get_stig_3pt_results(DAY, archived_run=run)
     assert old["players"] == result["players"]
+    # The completion transaction must retain its own rows across a refresh.
+    import json
+
+    with closing(jobs.connect()) as db:
+        (payload,) = db.execute("SELECT payload FROM shooting_backups").fetchall()
+        assert json.loads(payload[0])["players"] == old["players"]
 
 
 @pytest.mark.parametrize(
