@@ -49,6 +49,95 @@ def _unique(pairs):
     return {pid: next(iter(values.values())) for pid, values in names.items() if len(values) == 1}
 
 
+# A field name can itself contain a credential or personally identifying data.
+# Only emit fixed schema labels, never record values or dynamic map keys.
+_SCHEMA_FIELDS = frozenset(
+    """
+data result results response items records players player athletes roster teams participants
+playerId player_id id playerName player_name name fullName full_name firstName lastName
+first_name last_name shortName displayName default en names translations language
+teamId teamName participantId participantName sportId tournamentId fixtureId statusId
+participant1Id participant2Id participant1Name participant2Name startTime trueStartTime
+hasOdds statusName bookmakerOdds bookmakers markets outcomes odds active price createdAt
+limit exchangeMeta marketId outcomeId updatedAt pagination page count total error code
+changedAt bookmakerChangedAt priceAmerican priceFractional mainLine marketActive suspended
+bookmakerIsActive bookmakerFixtureId bookmakerMarketId bookmakerOutcomeId
+message details success metadata errors errorCode error_code
+""".split()
+)
+
+
+# Only documented codes may cross the diagnostic boundary. Arbitrary strings
+# in code fields can be request echoes, identifiers or credentials.
+_PROVIDER_CODES = frozenset(
+    """
+RESTRICTED_ACCESS MISSING_PARAMETER MISSING_PARAMETERS INVALID_PARAMETER
+MISSING_LANGUAGE NOT_FOUND FIXTURE_NOT_FOUND INVALID_API_KEY MISSING_API_KEY
+REQUEST_LIMIT_EXCEEDED RATE_LIMITED TOO_MANY_BOOKMAKERS PAYMENT_ERROR
+MAINTENANCE INTERNAL_ERROR
+""".split()
+)
+
+
+def provider_code(payload):
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        candidate = error.get("code")
+    else:
+        candidate = payload.get("errorCode", payload.get("error_code", payload.get("code", error)))
+    if candidate is None:
+        return None
+    if isinstance(candidate, str) and candidate in _PROVIDER_CODES:
+        return candidate
+    return "UNRECOGNIZED_CODE"
+
+
+def response_shape(payload):
+    """Bound both the depth and the total number of sample fields returned."""
+    budget = 80
+
+    def describe(value, depth):
+        nonlocal budget
+        budget -= 1
+        if isinstance(value, dict):
+            fields = {}
+            for key, child in value.items():
+                label = (
+                    key
+                    if key in _SCHEMA_FIELDS
+                    else ("<id>" if str(key).isdecimal() else "<other>")
+                )
+                if label not in fields:
+                    fields[label] = child
+                if len(fields) >= 32:
+                    break
+            shape = {"type": "object", "keys": list(fields)}
+            if depth and budget > 0:
+                sample = {}
+                for label, child in fields.items():
+                    if budget <= 0:
+                        break
+                    sample[label] = describe(child, depth - 1)
+                shape["sample"] = sample
+            return shape
+        if isinstance(value, list):
+            shape = {"type": "array", "length": len(value)}
+            if value and depth and budget > 0:
+                shape["sample"] = describe(value[0], depth - 1)
+            return shape
+        return {
+            str: "string",
+            int: "number",
+            float: "number",
+            bool: "boolean",
+            type(None): "null",
+        }.get(type(value), "unknown")
+
+    return describe(payload, 10)
+
+
 def directory(data):
     """Accept explicit player IDs only. Never infer IDs from list positions or teams."""
     if isinstance(data, dict) and "players" in data:

@@ -4,6 +4,7 @@ import hashlib
 import math
 import time
 from collections import Counter, OrderedDict, defaultdict
+from copy import deepcopy
 from datetime import date, timedelta
 from threading import Lock
 
@@ -151,6 +152,25 @@ def _game(key, game, detail):
     return result
 
 
+def _compact_schemas(details):
+    """Keep one sample per endpoint and failure reason without modifying cached grades."""
+    seen = set()
+    for game in details:
+        if "identityLookup" not in game:
+            continue
+        lookup = game["identityLookup"] = deepcopy(game["identityLookup"])
+        if "historySchema" in lookup:
+            if "history" in seen:
+                del lookup["historySchema"]
+            seen.add("history")
+        for attempt in lookup.get("attempts", []):
+            if "responseSchema" in attempt:
+                key = (attempt["endpoint"], attempt.get("reason"))
+                if key in seen:
+                    del attempt["responseSchema"]
+                seen.add(key)
+
+
 def study(key, start_date=None, game_count=1, fixture_id=None):
     games = select_games(key, start_date, game_count, fixture_id)
     totals = defaultdict(list)
@@ -170,6 +190,8 @@ def study(key, start_date=None, game_count=1, fixture_id=None):
             detail["error"] = str(exc) if isinstance(exc, nhl.ResearchError) else "lookup_failed"
             if detail["error"] in ("rate_limited", "unauthorized", "forbidden", "quota_exhausted"):
                 break
+    if len(details) > 1:
+        _compact_schemas(details)
     return dict(
         paperOnly=True,
         requestedGames=game_count,
