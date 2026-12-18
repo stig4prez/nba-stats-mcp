@@ -410,28 +410,51 @@ def enrich(key, result):
         for i in (1, 2)
         if game.get(f"participant{i}Id") is not None and game.get(f"participant{i}Name")
     }
+    identity = {"resolved": 0, "unresolved": 0}
+    name_stage = {"matched": 0, "notFoundOrAmbiguous": 0}
+    team_stage = {"verified": 0, "missingMembership": 0, "conflict": 0, "unverified": 0}
+    result["matchingStages"] = {"identity": identity, "name": name_stage, "team": team_stage}
     for row in rows:
         pid = row["playerId"]
         name = names.get(pid)
-        record = records.get(nhl_results.normalize(name or ""), {})
-        # Directory rosters can change after a trade. Compare only memberships
-        # in this game and require agreement with the official game-day team.
-        team_ids = memberships.get(pid, [])
-        candidates = teams.keys() & set(team_ids)
-        if record and candidates:
-            candidates = {
-                tid
-                for tid in candidates
-                if nhl_results.normalize(teams[tid]) == nhl_results.normalize(record["teamName"])
-            }
-            if not candidates:
-                record = {}
-        participant_id = next(iter(candidates)) if len(candidates) == 1 else None
+        record = records.get(nhl_results.player_key(name)) if name else None
+        candidates = teams.keys() & set(memberships.get(pid, ()))
+        identity["resolved" if name else "unresolved"] += 1
+        if name:
+            name_stage["matched" if record else "notFoundOrAmbiguous"] += 1
+        if record:
+            if not teams:
+                # Older fixture payloads lack participant IDs. Check the NHL game team.
+                fixture_teams = {
+                    nhl_results.normalize(game[f"participant{i}Name"])
+                    for i in (1, 2)
+                    if game.get(f"participant{i}Name")
+                }
+                if nhl_results.normalize(record["teamName"]) in fixture_teams:
+                    team_stage["verified"] += 1
+                else:
+                    team_stage["unverified"] += 1
+                    record = None
+            elif not candidates:
+                team_stage["missingMembership"] += 1
+                record = None
+            else:
+                candidates = {
+                    tid
+                    for tid in candidates
+                    if nhl_results.normalize(teams[tid])
+                    == nhl_results.normalize(record["teamName"])
+                }
+                if len(candidates) == 1:
+                    team_stage["verified"] += 1
+                else:
+                    team_stage["conflict"] += 1
+                    record = None
         row.update(
             playerName=name,
-            teamName=record.get("teamName"),
-            nhlPlayerId=record.get("nhlPlayerId"),
-            participantId=participant_id,
+            teamName=record["teamName"] if record else None,
+            nhlPlayerId=record["nhlPlayerId"] if record else None,
+            participantId=next(iter(candidates)) if len(candidates) == 1 else None,
         )
     result["identityLookup"]["matchedObservations"] = sum(
         r["nhlPlayerId"] is not None for r in rows

@@ -207,7 +207,10 @@ def test_enrichment_and_fail_closed(monkeypatch):
     record = dict(nhlPlayerId=8, teamName="Example Team", played=True, goals=1)
     monkeypatch.setattr(nhl_results, "game_records", lambda game: (1, {"exampleskater": record}))
     row = dict(playerId="7", marketId="m", outcomeId="y", outcomeName="Yes")
-    data = {"fixture": dict(GAME, fixtureId="example"), "observations": [row]}
+    data = {
+        "fixture": dict(GAME, fixtureId="example", participant1Name="Example Team"),
+        "observations": [row],
+    }
     nhl.enrich("first", data)
     assert (row["teamName"], row["playerName"], row["nhlPlayerId"]) == (
         "Example Team",

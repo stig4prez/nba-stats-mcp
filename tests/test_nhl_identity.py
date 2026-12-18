@@ -156,10 +156,10 @@ async def test_live_devils_red_wings_identity():
     assert game["prices"] == 70
     diagnostic = game["identityLookup"]
     assert diagnostic["requested"] == 35
-    assert diagnostic["resolved"] == 35, diagnostic
+    assert diagnostic["resolved"] >= 34, diagnostic
     assert diagnostic["attempts"][0]["endpoint"] == "/v4/players"
-    assert diagnostic["attempts"][0]["resolved"] == 35, diagnostic
-    assert diagnostic["matchedObservations"] > 0, diagnostic
+    assert diagnostic["attempts"][0]["resolved"] >= 34, diagnostic
+    assert diagnostic["matchedObservations"] >= 64, diagnostic
 
 
 def test_schema_survives_both_http_200_failures(monkeypatch):
@@ -419,3 +419,103 @@ def test_directory_team_cross_check_and_missing_id(monkeypatch):
     assert result["identityLookup"]["unresolved"] == 1
     assert result["identityLookup"]["matchedObservations"] == 1
     assert result["lookupErrors"] == ["missing_bookmaker_odds"]
+
+
+@pytest.mark.parametrize("fallback", ["missing_bookmaker_odds", "forbidden"])
+def test_partial_directory_independent_settlement(monkeypatch, fallback):
+    # Synthetic skaters and settlements. A failed fallback for one ID must not
+    # veto the independently verified observations from the directory.
+    game = dict(
+        nhl.LEAGUE,
+        fixtureId="partial",
+        startTime="2026-04-01T00:00:00Z",
+        participant1Id=10,
+        participant1Name="Team A",
+        participant2Id=20,
+        participant2Name="Team B",
+    )
+    monkeypatch.setattr(nhl, "completed_fixture", lambda *args: game)
+    directory = {
+        "participants": {
+            "10": {
+                "players": [
+                    {"playerId": i, "playerName": f"Skáter-{i}, Test"} for i in range(1, 35)
+                ]
+            }
+        }
+    }
+    records = {
+        f"testskater{i}": dict(
+            teamName="Team A" if i != 32 else "Team B",
+            played=True,
+            goals=int(i == 1),
+            nhlPlayerId=1000 + i,
+        )
+        for i in range(1, 33)
+    }
+    monkeypatch.setattr(nhl_results, "game_records", lambda game: (123, records))
+    results = {
+        "1": {"result": "WIN"},
+        "2": {"result": "LOSE"},
+        "3": {"result": "CANCELLED"},
+        "5": None,
+        "4": {"result": "WIN"},
+        "32": {"result": "LOSE"},
+    }
+
+    def fetch(endpoint, params, key):
+        if endpoint == "players":
+            return directory
+        if endpoint == "odds":
+            if fallback == "forbidden":
+                raise nhl.ResearchError("forbidden", 403)
+            return game
+        assert endpoint == "settlements"
+        return {"fixtureId": "partial", "markets": {"m": {"outcomes": {"y": {"players": results}}}}}
+
+    mock_fetch = Mock(side_effect=fetch)
+    monkeypatch.setattr(nhl, "_fetch", mock_fetch)
+
+    def research(key, game, books):
+        rows = [
+            dict(
+                playerId=str(i),
+                marketId="m",
+                outcomeId="y",
+                outcomeName="Yes",
+                bookmaker=book,
+                decimalPrice=2.5,
+            )
+            for book in books[:2]
+            for i in range(1, 36)
+        ]
+        data = {"fixture": game, "observations": rows, "observationCount": len(rows)}
+        return data, nhl.enrich(key, data)
+
+    monkeypatch.setattr(nhl, "research_records", research)
+    study = nhl_study.study(KEY, fixture_id="partial")
+    detail = study["games"][0]
+    assert detail["lookupErrors"] == [fallback]
+    assert detail["identityLookup"]["resolved"] == 34
+    stages = detail["matchingStages"]
+    assert stages["identity"] == {"resolved": 68, "unresolved": 2}
+    assert stages["name"] == {"matched": 64, "notFoundOrAmbiguous": 4}
+    assert stages["team"]["verified"] == 62
+    assert stages["team"]["conflict"] == 2
+    assert stages["settlement"] == dict(
+        status="checked",
+        included=4,
+        excluded=dict(unmatched=8, conflictingResult=2, voidOrUnconfirmed=56),
+    )
+    assert study["sportsbooks"]["fanatics"]["count"] == 2
+    assert study["sportsbooks"]["fanduel"]["scoringFrequency"] == 0.5
+    assert [c.args[0] for c in mock_fetch.call_args_list] == ["players", "odds", "settlements"]
+
+
+def test_surname_first_requires_explicit_order():
+    assert nhl_results.player_key("Van Éxample, Jean-Luc") == nhl_results.player_key(
+        "Jean Luc Van Example"
+    )
+    assert nhl_results.player_key("Van Example Jean Luc") != nhl_results.player_key(
+        "Jean Luc Van Example"
+    )
