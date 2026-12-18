@@ -37,13 +37,13 @@ def test_identity_map_and_cache(monkeypatch):
     }
     assert nhl_results.identities(odds) == {}
     del odds["bookmakerOdds"]["book"]["markets"]["1"]["outcomes"]["no"]
-    fetch = Mock(return_value=dict(odds, fixtureId="example"))
+    fetch = Mock(side_effect=[{}, dict(odds, fixtureId="example")])
     monkeypatch.setattr(nhl, "_fetch", fetch)
     for attr in ("_identity_cache", "_cache", "_next_call"):
         monkeypatch.setattr(nhl, attr, nhl.OrderedDict())
     assert nhl._names("key", "example", {"1"}) == {"1": "Example One"}
     assert nhl._names("key", "other", {"1"}) == {"1": "Example One"}
-    fetch.assert_called_once_with(
+    fetch.assert_called_with(
         "odds", {"fixtureId": "example", "verbosity": 3, "language": "en"}, "key"
     )
 

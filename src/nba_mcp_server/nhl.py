@@ -28,6 +28,11 @@ _identity_cache = OrderedDict()
 class ResearchError(Exception):
     """Only fixed public status codes may be returned to callers."""
 
+    def __init__(self, reason, status=None, provider_code=None):
+        super().__init__(reason)
+        self.status = status
+        self.provider_code = provider_code
+
 
 def _fetch(endpoint, params, key):
     # No redirects or request URL logs. The query contains the credential.
@@ -36,15 +41,53 @@ def _fetch(endpoint, params, key):
         conn.request("GET", f"/v4/{endpoint}?" + urlencode(dict(params, apiKey=key)))
         response = conn.getresponse()
         if response.status != 200:
-            raise ResearchError(
-                {401: "unauthorized", 403: "forbidden", 429: "rate_limited"}.get(
-                    response.status, "service_error"
-                )
-            )
-        return json.loads(response.read())
+            code = None
+            if endpoint in ("players", "odds"):
+                try:
+                    candidate = json.loads(response.read(8192))["error"]["code"]
+                    if candidate in (
+                        "RESTRICTED_ACCESS",
+                        "MISSING_PARAMETER",
+                        "MISSING_PARAMETERS",
+                        "INVALID_PARAMETER",
+                        "MISSING_LANGUAGE",
+                        "NOT_FOUND",
+                        "FIXTURE_NOT_FOUND",
+                        "INVALID_API_KEY",
+                        "MISSING_API_KEY",
+                        "REQUEST_LIMIT_EXCEEDED",
+                        "RATE_LIMITED",
+                    ):
+                        code = candidate
+                except (ValueError, TypeError, KeyError, HTTPException, OSError):
+                    pass
+            reason = {
+                400: "invalid_parameters",
+                401: "unauthorized",
+                403: "forbidden",
+                404: "not_found",
+                429: "rate_limited",
+            }.get(response.status, "service_error")
+            if endpoint not in ("players", "odds") and response.status in (400, 404):
+                reason = "service_error"
+            if code == "REQUEST_LIMIT_EXCEEDED":
+                reason = "quota_exhausted"
+            raise ResearchError(reason, response.status, code)
+        try:
+            return json.loads(response.read())
+        except (ValueError, OSError, HTTPException) as exc:
+            if endpoint not in ("players", "odds"):
+                raise
+            if isinstance(exc, ValueError):
+                reason = "invalid_json"
+            elif isinstance(exc, TimeoutError):
+                reason = "timeout"
+            else:
+                reason = "connection_error"
+            raise ResearchError(reason, response.status) from None
 
 
-def _get(endpoint, params, key):
+def _get(endpoint, params, key, diagnostic=None):
     # Serialize cache misses, including simultaneous requests for the same game.
     identity = (hashlib.sha256(key.encode()).digest(), endpoint, urlencode(params))
     historical = endpoint == "historical-odds"
@@ -54,19 +97,30 @@ def _get(endpoint, params, key):
             expires, compressed = _cache.pop(identity)
             if expires > now:
                 _cache[identity] = (expires, compressed)
+                if diagnostic is not None:
+                    diagnostic["cacheHit"] = True
                 return json.loads(gzip.decompress(compressed))
         delay = _next_call.get(endpoint, 0) - now
         if delay > 0:
             time.sleep(delay)
         try:
             data = _fetch(endpoint, params, key)
+            if diagnostic is not None:
+                diagnostic["httpStatus"] = 200
         finally:
             _next_call[endpoint] = time.monotonic() + (5 if historical else 0.5)
-        if historical:
+        if endpoint == "players":
+            try:
+                if key in json.dumps(data, ensure_ascii=False):
+                    raise ResearchError("invalid_response")
+                data = nhl_results.directory(data)
+            except ValueError:
+                raise ResearchError("invalid_player_directory") from None
+        elif historical:
             if data["fixtureId"] != params["fixtureId"] or not isinstance(data["bookmakers"], dict):
                 raise ResearchError("invalid_response")
         elif endpoint in ("fixture", "odds", "settlements"):
-            if data["fixtureId"] != params["fixtureId"]:
+            if not isinstance(data, dict) or data.get("fixtureId") != params["fixtureId"]:
                 raise ResearchError("invalid_response")
         elif not isinstance(data, list):
             raise ResearchError("invalid_response")
@@ -74,9 +128,11 @@ def _get(endpoint, params, key):
         if key in raw:
             raise ResearchError("invalid_response")
         if endpoint == "odds":
+            if not isinstance(data.get("bookmakerOdds"), dict):
+                raise ResearchError("missing_bookmaker_odds")
             data = nhl_results.identities(data)
             raw = json.dumps(data)
-        ttl = 259200 if historical or endpoint in ("odds", "settlements") else 900
+        ttl = 259200 if historical or endpoint in ("players", "odds", "settlements") else 900
         _cache[identity] = (time.monotonic() + ttl, gzip.compress(raw.encode(), compresslevel=1))
         while len(_cache) > 16:
             _cache.popitem(last=False)
@@ -237,7 +293,7 @@ def _research(key, game, books):
     return research_records(key, game, books)[0]
 
 
-def _names(key, fixture_id, ids, errors=None):
+def _names(key, fixture_id, ids, errors=None, diagnostics=None):
     scope = hashlib.sha256(key.encode()).digest()
     with _lock:
         now = time.monotonic()
@@ -247,20 +303,55 @@ def _names(key, fixture_id, ids, errors=None):
             for expires, name in [_identity_cache.get((scope, pid), (0, None))]
             if expires > now
         }
-    if ids - names.keys():
+    attempts = []
+    if diagnostics is not None:
+        diagnostics.update(requested=len(ids), cached=len(names), attempts=attempts)
+    failure = None
+    sources = (
+        ("players", {"sportId": LEAGUE["sportId"], "language": "en"}),
+        ("odds", {"fixtureId": fixture_id, "verbosity": 3, "language": "en"}),
+    )
+    for endpoint, params in sources:
+        missing = ids - names.keys()
+        if not missing:
+            break
+        attempt = dict(endpoint="/v4/" + endpoint, httpStatus=None, cacheHit=False, resolved=0)
+        attempts.append(attempt)
         try:
-            fetched = _get("odds", {"fixtureId": fixture_id, "verbosity": 3, "language": "en"}, key)
+            fetched = _get(endpoint, params, key, diagnostic=attempt)
         except LOOKUP_ERRORS as exc:
-            if errors is None:
-                raise
-            errors.append(str(exc) if isinstance(exc, ResearchError) else "identity_lookup_failed")
-            return names
+            if isinstance(exc, ResearchError):
+                failure = str(exc)
+                attempt["httpStatus"] = exc.status or attempt["httpStatus"]
+                if exc.provider_code:
+                    attempt["providerCode"] = exc.provider_code
+            elif isinstance(exc, TimeoutError):
+                failure = "timeout"
+            elif isinstance(exc, (OSError, HTTPException)):
+                failure = "connection_error"
+            else:
+                failure = "invalid_identity_response"
+            attempt["reason"] = failure
+            if failure in ("unauthorized", "rate_limited", "quota_exhausted"):
+                break
+            continue
+        attempt["availableNames"] = len(fetched)
+        new = {pid: fetched[pid] for pid in missing if pid in fetched}
+        attempt["resolved"] = len(new)
+        if len(new) < len(missing):
+            attempt["reason"] = "missing_player_ids" if fetched else "no_player_names"
         with _lock:
-            for pid, name in fetched.items():
+            for pid, name in new.items():
                 _identity_cache[scope, pid] = (now + 259200, name)
             while len(_identity_cache) > 10000:
                 _identity_cache.popitem(last=False)
-        names.update(fetched)
+        names.update(new)
+    if diagnostics is not None:
+        diagnostics.update(resolved=len(names), unresolved=len(ids) - len(names))
+    if len(names) < len(ids) and failure:
+        if errors is None:
+            raise ResearchError(failure)
+        errors.append(failure)
     return names
 
 
@@ -281,9 +372,14 @@ def enrich(key, result):
     names, records = {}, {}
     result["nhlGameId"] = None
     result["lookupErrors"] = []
+    result["identityLookup"] = {}
     if rows:
         names = _names(
-            key, game["fixtureId"], {r["playerId"] for r in rows}, result["lookupErrors"]
+            key,
+            game["fixtureId"],
+            {r["playerId"] for r in rows},
+            result["lookupErrors"],
+            result["identityLookup"],
         )
         if game.get("participant1Name") and game.get("participant2Name"):
             try:
@@ -296,6 +392,9 @@ def enrich(key, result):
         row.update(
             playerName=name, teamName=record.get("teamName"), nhlPlayerId=record.get("nhlPlayerId")
         )
+    result["identityLookup"]["matchedObservations"] = sum(
+        r["nhlPlayerId"] is not None for r in rows
+    )
     return records
 
 

@@ -114,7 +114,7 @@ _grades = OrderedDict()
 _grade_lock = Lock()
 
 
-def _game(key, game):
+def _game(key, game, detail):
     fid = game["fixtureId"]
     cache_key = (
         hashlib.sha256(key.encode()).digest(),
@@ -125,21 +125,23 @@ def _game(key, game):
     with _grade_lock:
         cached = _grades.get(cache_key)
         if cached and cached[0] > time.monotonic():
-            return cached[1]
+            info, graded, rejected = cached[1]
+            return dict(info, studyCacheHit=True), graded, rejected
     data, records = nhl.research_records(key, game, nhl.BOOKS)
+    detail.update(
+        nhlGameId=data["nhlGameId"],
+        prices=data["observationCount"],
+        lookupErrors=data["lookupErrors"],
+        identityLookup=data.get("identityLookup", {}),
+    )
     for error in data["lookupErrors"]:
-        if error in ("rate_limited", "unauthorized", "forbidden"):
+        if error in ("rate_limited", "unauthorized", "forbidden", "quota_exhausted"):
             raise nhl.ResearchError(error)
     settlements = {}
     if any(r["nhlPlayerId"] for r in data["observations"]):
         settlements = nhl._get("settlements", {"fixtureId": fid}, key)["markets"]
     graded, rejected = grade(data["observations"], records, settlements)
-    info = dict(
-        nhlGameId=data["nhlGameId"],
-        prices=data["observationCount"],
-        lookupErrors=data["lookupErrors"],
-        included=sum(map(len, graded.values())),
-    )
+    info = dict(detail, included=sum(map(len, graded.values())))
     result = info, graded, rejected
     if not data["lookupErrors"] and (info["included"] or not info["prices"]):
         with _grade_lock:
@@ -159,14 +161,14 @@ def study(key, start_date=None, game_count=1, fixture_id=None):
         detail = {"fixtureId": fid}
         details.append(detail)
         try:
-            info, graded, rejected = _game(key, game)
+            info, graded, rejected = _game(key, game, detail)
             detail.update(info)
             exclusions.update(rejected)
             for book, rows in graded.items():
                 totals[book].extend(rows)
         except nhl.LOOKUP_ERRORS as exc:
             detail["error"] = str(exc) if isinstance(exc, nhl.ResearchError) else "lookup_failed"
-            if detail["error"] in ("rate_limited", "unauthorized", "forbidden"):
+            if detail["error"] in ("rate_limited", "unauthorized", "forbidden", "quota_exhausted"):
                 break
     return dict(
         paperOnly=True,
