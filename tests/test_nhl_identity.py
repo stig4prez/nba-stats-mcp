@@ -153,9 +153,12 @@ async def test_live_devils_red_wings_identity():
     assert result["status"] == "ok"
     game = result["games"][0]
     assert game.get("nhlGameId") == 2026020496, game
-    assert game["prices"] > 0
+    assert game["prices"] == 70
     diagnostic = game["identityLookup"]
-    assert diagnostic["resolved"] > 0, diagnostic
+    assert diagnostic["requested"] == 35
+    assert diagnostic["resolved"] == 35, diagnostic
+    assert diagnostic["attempts"][0]["endpoint"] == "/v4/players"
+    assert diagnostic["attempts"][0]["resolved"] == 35, diagnostic
     assert diagnostic["matchedObservations"] > 0, diagnostic
 
 
@@ -293,3 +296,126 @@ def test_schema_cache_replay(monkeypatch):
     assert first["attempts"][0]["responseSchema"] == second["attempts"][0]["responseSchema"]
     assert second["attempts"][0]["cacheHit"]
     assert fetch.call_count == 1
+
+
+def test_confirmed_participant_directory_with_35_ids_and_70_prices(monkeypatch):
+    # Synthetic records mirror the observed shape and counts, never live mappings.
+    def roster(start, stop):
+        return {
+            "players": [
+                {"playerId": i, "playerName": f"Test Skater {i}"} for i in range(start, stop)
+            ]
+        }
+
+    payload = {"participants": {"501": roster(1, 24), "502": roster(24, 46)}}
+    fetch = Mock(return_value=payload)
+    monkeypatch.setattr(nhl, "_fetch", fetch)
+    records = {
+        f"testskater{i}": dict(
+            nhlPlayerId=1000 + i, teamName="Team A" if i < 24 else "Team B", played=True, goals=0
+        )
+        for i in range(1, 36)
+    }
+    monkeypatch.setattr(nhl_results, "game_records", lambda game: (123, records))
+    game = nhl._fixture(
+        dict(
+            nhl.LEAGUE,
+            fixtureId="test",
+            participant1Id=501,
+            participant2Id=502,
+            participant1Name="Team A",
+            participant2Name="Team B",
+        )
+    )
+    rows = [
+        dict(playerId=str(i), bookmaker=b, marketId="m", outcomeId="y", outcomeName="Yes")
+        for b in ("fanatics", "fanduel")
+        for i in range(1, 36)
+    ]
+    result = {"fixture": game, "observations": rows}
+    nhl.enrich(KEY, result)
+    diag = result["identityLookup"]
+    assert diag["requested"] == diag["resolved"] == 35
+    assert diag["matchedObservations"] == 70
+    assert result["lookupErrors"] == []
+    assert [a["endpoint"] for a in diag["attempts"]] == ["/v4/players"]
+    assert rows[0]["playerName"] == "Test Skater 1"
+    assert [r["participantId"] for r in rows[:35]] == ["501"] * 23 + ["502"] * 12
+    assert "Test Skater" not in json.dumps(diag)
+    assert nhl_study.grade(rows, records, {})[1] == {"voidOrUnconfirmed": 70}
+    for expected_cache in (35, 0):
+        if not expected_cache:
+            nhl._identity_cache.clear()
+        result["observations"] = [dict(playerId=r["playerId"]) for r in rows]
+        nhl.enrich(KEY, result)
+        assert result["identityLookup"]["cached"] == expected_cache
+        assert result["observations"][-1]["participantId"] == "502"
+    fetch.assert_called_once_with("players", {"sportId": 15, "language": "en"}, KEY)
+
+
+def test_directory_does_not_infer_missing_or_conflicting_names():
+    data = {
+        "participants": {
+            "10": {
+                "players": [
+                    None,
+                    {},
+                    {"playerId": 0, "playerName": "No Player"},
+                    {"playerName": "Missing ID"},
+                    {"playerId": 2, "playerName": None},
+                    {"playerId": 3, "playerName": "First Name"},
+                    {"playerId": 4, "playerName": "Same Name"},
+                ]
+            },
+            "11": {
+                "players": [
+                    {"playerId": 3, "playerName": "Different Name"},
+                    {"playerId": 4, "playerName": "Same Name"},
+                ]
+            },
+            "12": {"players": None},
+        }
+    }
+    assert nhl_results.directory(data) == {"4": "Same Name"}
+    assert nhl_results.directory(data, include_participants=True) == {
+        "4": {"name": "Same Name", "participantIds": ["10", "11"]}
+    }
+
+
+def test_directory_team_cross_check_and_missing_id(monkeypatch):
+    payload = {
+        "participants": {
+            "10": {
+                "players": [
+                    {"playerId": 1, "playerName": "Test One"},
+                    {"playerId": 2, "playerName": "Test Two"},
+                ]
+            },
+            "11": {"players": [{"playerId": 2, "playerName": "Test Two"}]},
+        }
+    }
+    fetch = Mock(side_effect=[payload, {"fixtureId": "test", "statusId": 2}])
+    monkeypatch.setattr(nhl, "_fetch", fetch)
+    records = {
+        "testone": dict(nhlPlayerId=8, teamName="Team B"),
+        "testtwo": dict(nhlPlayerId=9, teamName="Team B"),
+    }
+    monkeypatch.setattr(nhl_results, "game_records", lambda game: (123, records))
+    rows = [{"playerId": str(i)} for i in (1, 2, 3)]
+    result = dict(
+        fixture=dict(
+            fixtureId="test",
+            participant1Id=10,
+            participant2Id=11,
+            participant1Name="Team A",
+            participant2Name="Team B",
+        ),
+        observations=rows,
+    )
+    nhl.enrich(KEY, result)
+    assert rows[0]["nhlPlayerId"] is None
+    assert rows[1]["participantId"] == "11" and rows[1]["nhlPlayerId"] == 9
+    assert rows[2]["playerName"] is None
+    assert result["identityLookup"]["unresolved"] == 1
+    assert result["identityLookup"]["matchedObservations"] == 1
+    assert result["lookupErrors"] == ["missing_bookmaker_odds"]

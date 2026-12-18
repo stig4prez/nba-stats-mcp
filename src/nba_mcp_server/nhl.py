@@ -116,7 +116,7 @@ def _get(endpoint, params, key, diagnostic=None):
             try:
                 if key in json.dumps(data, ensure_ascii=False):
                     raise ResearchError("invalid_response")
-                data = nhl_results.directory(data)
+                data = nhl_results.directory(data, include_participants=True)
             except ValueError:
                 raise ResearchError("invalid_player_directory") from None
         elif historical:
@@ -164,6 +164,8 @@ def _fixture(game):
             "fixtureId",
             "startTime",
             "trueStartTime",
+            "participant1Id",
+            "participant2Id",
             "participant1Name",
             "participant2Name",
             "hasOdds",
@@ -299,26 +301,26 @@ def _research(key, game, books):
     return research_records(key, game, books)[0]
 
 
-def _names(key, fixture_id, ids, errors=None, diagnostics=None):
+def _names(key, fixture_id, ids, errors=None, diagnostics=None, memberships=None):
     scope = hashlib.sha256(key.encode()).digest()
     with _lock:
         now = time.monotonic()
-        names = {
-            pid: name
+        identities = {
+            pid: identity
             for pid in ids
-            for expires, name in [_identity_cache.get((scope, pid), (0, None))]
+            for expires, identity in [_identity_cache.get((scope, pid), (0, None))]
             if expires > now
         }
     attempts = []
     if diagnostics is not None:
-        diagnostics.update(requested=len(ids), cached=len(names), attempts=attempts)
+        diagnostics.update(requested=len(ids), cached=len(identities), attempts=attempts)
     failure = None
     sources = (
         ("players", {"sportId": LEAGUE["sportId"], "language": "en"}),
         ("odds", {"fixtureId": fixture_id, "verbosity": 3, "language": "en"}),
     )
     for endpoint, params in sources:
-        missing = ids - names.keys()
+        missing = ids - identities.keys()
         if not missing:
             break
         attempt = dict(endpoint="/v4/" + endpoint, httpStatus=None, cacheHit=False, resolved=0)
@@ -349,17 +351,25 @@ def _names(key, fixture_id, ids, errors=None, diagnostics=None):
         if len(new) < len(missing):
             attempt["reason"] = "missing_player_ids" if fetched else "no_player_names"
         with _lock:
-            for pid, name in new.items():
-                _identity_cache[scope, pid] = (now + 259200, name)
+            for pid, identity in new.items():
+                _identity_cache[scope, pid] = (now + 259200, identity)
             while len(_identity_cache) > 10000:
                 _identity_cache.popitem(last=False)
-        names.update(new)
+        identities.update(new)
     if diagnostics is not None:
-        diagnostics.update(resolved=len(names), unresolved=len(ids) - len(names))
-    if len(names) < len(ids) and failure:
+        diagnostics.update(resolved=len(identities), unresolved=len(ids) - len(identities))
+    if len(identities) < len(ids) and failure:
         if errors is None:
             raise ResearchError(failure)
         errors.append(failure)
+    names = {}
+    for pid, identity in identities.items():
+        if isinstance(identity, dict):
+            names[pid] = identity["name"]
+            if memberships is not None:
+                memberships[pid] = identity["participantIds"]
+        else:
+            names[pid] = identity
     return names
 
 
@@ -377,7 +387,7 @@ LOOKUP_ERRORS = (
 def enrich(key, result):
     game = result["fixture"]
     rows = result["observations"]
-    names, records = {}, {}
+    names, records, memberships = {}, {}, {}
     result["nhlGameId"] = None
     result["lookupErrors"] = []
     result["identityLookup"] = {}
@@ -388,17 +398,40 @@ def enrich(key, result):
             {r["playerId"] for r in rows},
             result["lookupErrors"],
             result["identityLookup"],
+            memberships,
         )
         if game.get("participant1Name") and game.get("participant2Name"):
             try:
                 result["nhlGameId"], records = nhl_results.game_records(game)
             except LOOKUP_ERRORS:
                 result["lookupErrors"].append("nhl_lookup_failed")
+    teams = {
+        str(game[f"participant{i}Id"]): game[f"participant{i}Name"]
+        for i in (1, 2)
+        if game.get(f"participant{i}Id") is not None and game.get(f"participant{i}Name")
+    }
     for row in rows:
-        name = names.get(row["playerId"])
+        pid = row["playerId"]
+        name = names.get(pid)
         record = records.get(nhl_results.normalize(name or ""), {})
+        # Directory rosters can change after a trade. Compare only memberships
+        # in this game and require agreement with the official game-day team.
+        team_ids = memberships.get(pid, [])
+        candidates = teams.keys() & set(team_ids)
+        if record and candidates:
+            candidates = {
+                tid
+                for tid in candidates
+                if nhl_results.normalize(teams[tid]) == nhl_results.normalize(record["teamName"])
+            }
+            if not candidates:
+                record = {}
+        participant_id = next(iter(candidates)) if len(candidates) == 1 else None
         row.update(
-            playerName=name, teamName=record.get("teamName"), nhlPlayerId=record.get("nhlPlayerId")
+            playerName=name,
+            teamName=record.get("teamName"),
+            nhlPlayerId=record.get("nhlPlayerId"),
+            participantId=participant_id,
         )
     result["identityLookup"]["matchedObservations"] = sum(
         r["nhlPlayerId"] is not None for r in rows

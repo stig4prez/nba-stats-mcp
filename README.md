@@ -411,6 +411,11 @@ Historical observations retain the original OddsPapi ID. The server requests
 `GET /v4/players` with `sportId=15` and `language=en`. OddsPapi lists this endpoint in
 its [quota](https://oddspapi.io/docs/requests-and-quota) and
 [rate limit](https://oddspapi.io/docs/errors) tables. A directory lookup costs one request.
+The directory groups players by participant ID. The resolver reads each participant’s
+`players` array and converts numeric `playerId` values to strings. Both caches retain
+roster memberships. When a membership matches a fixture team, it must agree with the
+game-day NHL team for the skater to be matched. A unique fixture membership is
+reported as `participantId`. A directory name alone cannot establish participation.
 For missing IDs, the fallback reads `playerName` from [fixture odds](https://oddspapi.io/docs/get-odds)
 at verbosity 3. The server caches identities by credential and ID for three days.
 
