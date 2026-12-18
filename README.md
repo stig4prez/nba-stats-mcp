@@ -424,7 +424,9 @@ response with missing IDs does not establish a player match.
 
 For a single game, inspect `identityLookup.historySchema` and each attempt’s
 `responseSchema`. These report JSON types, allowlisted field names and a bounded
-sample of nested structure. Dynamic keys appear as `<id>` or `<other>` and scalar
+sample of nested structure, including array lengths. Documented OddsPapi error
+codes appear in `providerCode` even on HTTP 200. Unknown codes are masked as
+`UNRECOGNIZED_CODE`. Dynamic keys appear as `<id>` or `<other>` and scalar
 values are omitted. Batches retain the first sample per endpoint and failure reason.
 
 The [historical response](https://oddspapi.io/docs/get-historical-odds) maps player IDs

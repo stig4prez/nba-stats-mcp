@@ -28,10 +28,11 @@ _identity_cache = OrderedDict()
 class ResearchError(Exception):
     """Only fixed public status codes may be returned to callers."""
 
-    def __init__(self, reason, status=None, provider_code=None):
+    def __init__(self, reason, status=None, provider_code=None, schema=None):
         super().__init__(reason)
         self.status = status
         self.provider_code = provider_code
+        self.schema = schema
 
 
 def _fetch(endpoint, params, key):
@@ -41,25 +42,13 @@ def _fetch(endpoint, params, key):
         conn.request("GET", f"/v4/{endpoint}?" + urlencode(dict(params, apiKey=key)))
         response = conn.getresponse()
         if response.status != 200:
-            code = None
+            code = schema = None
             if endpoint in ("players", "odds"):
                 try:
-                    candidate = json.loads(response.read(8192))["error"]["code"]
-                    if candidate in (
-                        "RESTRICTED_ACCESS",
-                        "MISSING_PARAMETER",
-                        "MISSING_PARAMETERS",
-                        "INVALID_PARAMETER",
-                        "MISSING_LANGUAGE",
-                        "NOT_FOUND",
-                        "FIXTURE_NOT_FOUND",
-                        "INVALID_API_KEY",
-                        "MISSING_API_KEY",
-                        "REQUEST_LIMIT_EXCEEDED",
-                        "RATE_LIMITED",
-                    ):
-                        code = candidate
-                except (ValueError, TypeError, KeyError, HTTPException, OSError):
+                    body = json.loads(response.read(8192))
+                    code = nhl_results.provider_code(body)
+                    schema = nhl_results.response_shape(body)
+                except (ValueError, TypeError, HTTPException, OSError, RecursionError):
                     pass
             reason = {
                 400: "invalid_parameters",
@@ -72,7 +61,7 @@ def _fetch(endpoint, params, key):
                 reason = "service_error"
             if code == "REQUEST_LIMIT_EXCEEDED":
                 reason = "quota_exhausted"
-            raise ResearchError(reason, response.status, code)
+            raise ResearchError(reason, response.status, code, schema)
         try:
             return json.loads(response.read())
         except (ValueError, OSError, HTTPException) as exc:
@@ -103,6 +92,8 @@ def _get(endpoint, params, key, diagnostic=None):
                 if endpoint in ("players", "odds"):
                     if diagnostic is not None:
                         diagnostic["responseSchema"] = cached["schema"]
+                        if cached.get("providerCode"):
+                            diagnostic["providerCode"] = cached["providerCode"]
                     return cached["names"]
                 return cached
         delay = _next_call.get(endpoint, 0) - now
@@ -116,8 +107,11 @@ def _get(endpoint, params, key, diagnostic=None):
             _next_call[endpoint] = time.monotonic() + (5 if historical else 0.5)
         if endpoint in ("players", "odds"):
             schema = nhl_results.response_shape(data)
+            code = nhl_results.provider_code(data)
             if diagnostic is not None:
                 diagnostic["responseSchema"] = schema
+                if code:
+                    diagnostic["providerCode"] = code
         if endpoint == "players":
             try:
                 if key in json.dumps(data, ensure_ascii=False):
@@ -141,7 +135,7 @@ def _get(endpoint, params, key, diagnostic=None):
                 raise ResearchError("missing_bookmaker_odds")
             data = nhl_results.identities(data)
         if endpoint in ("players", "odds"):
-            raw = json.dumps({"names": data, "schema": schema})
+            raw = json.dumps({"names": data, "schema": schema, "providerCode": code})
         ttl = 259200 if historical or endpoint in ("players", "odds", "settlements") else 900
         _cache[identity] = (time.monotonic() + ttl, gzip.compress(raw.encode(), compresslevel=1))
         while len(_cache) > 16:
@@ -335,6 +329,8 @@ def _names(key, fixture_id, ids, errors=None, diagnostics=None):
             if isinstance(exc, ResearchError):
                 failure = str(exc)
                 attempt["httpStatus"] = exc.status or attempt["httpStatus"]
+                if exc.schema is not None:
+                    attempt["responseSchema"] = exc.schema
                 if exc.provider_code:
                     attempt["providerCode"] = exc.provider_code
             elif isinstance(exc, TimeoutError):

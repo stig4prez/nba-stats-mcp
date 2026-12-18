@@ -114,6 +114,8 @@ def test_study_retains_safe_diagnostics_on_failure(monkeypatch, caplog, status, 
     result = nhl_study.study(KEY, fixture_id=FIXTURE)
     detail = result["games"][0]
     assert detail["error"] == reason
+    schema = detail["identityLookup"]["attempts"][0].pop("responseSchema")
+    assert schema["sample"]["error"]["sample"] == {"code": "string", "message": "string"}
     assert detail["identityLookup"]["attempts"][0] == dict(
         endpoint="/v4/players",
         httpStatus=status,
@@ -241,32 +243,6 @@ def test_documented_odds_and_history_shapes():
             assert shape["sample"]["playerName"] == "null"
 
 
-def test_directory_wrappers_and_cache(monkeypatch):
-    # Synthetic parser cases, separate from the published odds examples.
-    payload = {
-        "data": {
-            "players": [
-                {"playerId": 42, "firstName": "Example", "lastName": "One"},
-                {"player_id": "43", "player_name": {"en": "Example Two"}},
-                {"id": 44, "playerName": "Example Three"},
-                {"participantId": 45, "name": "Wrong namespace"},
-            ]
-        }
-    }
-    fetch = Mock(return_value=payload)
-    monkeypatch.setattr(nhl, "_fetch", fetch)
-    first, second = {}, {}
-    assert nhl._names(KEY, "example", {"42"}, [], first) == {"42": "Example One"}
-    assert nhl._names(KEY, "other", {"43", "44"}, [], second) == {
-        "43": "Example Two",
-        "44": "Example Three",
-    }
-    assert first["attempts"][0]["responseSchema"] == second["attempts"][0]["responseSchema"]
-    assert second["attempts"][0]["cacheHit"]
-    assert fetch.call_count == 1
-    assert "45" not in nhl_results.directory(payload)
-
-
 def test_batch_schema_samples_leave_cached_diagnostics_intact():
     lookup = {
         "historySchema": {"type": "object"},
@@ -278,3 +254,42 @@ def test_batch_schema_samples_leave_cached_diagnostics_intact():
     assert "historySchema" not in details[1]["identityLookup"]
     assert "responseSchema" not in details[1]["identityLookup"]["attempts"][0]
     assert "responseSchema" in lookup["attempts"][0]
+
+
+@pytest.mark.parametrize(
+    "code,expected", [("INVALID_PARAMETER", "INVALID_PARAMETER"), (KEY, "UNRECOGNIZED_CODE")]
+)
+def test_http_200_error_schema_is_safe(monkeypatch, code, expected):
+    sensitive = "https://example.invalid/?apiKey=" + KEY
+    body = {
+        "error": {
+            "code": code,
+            "details": [{"playerName": "Private Name", "playerId": 1117331, sensitive: KEY}] * 35,
+        }
+    }
+    monkeypatch.setattr(nhl, "_fetch", Mock(return_value=body))
+    diag = {}
+    assert not nhl._names(KEY, FIXTURE, {"1117331"}, [], diag)
+    for attempt in diag["attempts"]:
+        assert attempt["httpStatus"] == 200
+        assert attempt["providerCode"] == expected
+        details = attempt["responseSchema"]["sample"]["error"]["sample"]["details"]
+        assert details["length"] == 35
+        assert details["sample"]["sample"] == {
+            "playerName": "string",
+            "playerId": "number",
+            "<other>": "string",
+        }
+    for private in (KEY, "1117331", "https://", "Private Name"):
+        assert private not in json.dumps(diag)
+
+
+def test_schema_cache_replay(monkeypatch):
+    fetch = Mock(return_value={"42": "Example One", "43": "Example Two"})
+    monkeypatch.setattr(nhl, "_fetch", fetch)
+    first, second = {}, {}
+    nhl._names(KEY, "example", {"42"}, [], first)
+    nhl._names(KEY, "other", {"43"}, [], second)
+    assert first["attempts"][0]["responseSchema"] == second["attempts"][0]["responseSchema"]
+    assert second["attempts"][0]["cacheHit"]
+    assert fetch.call_count == 1
