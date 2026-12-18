@@ -69,7 +69,7 @@ async def batch(db, client, paths):
     return results
 
 
-async def collect(day, db):
+async def collect(day, db, *, shooting=False):
     db.execute("CREATE TABLE IF NOT EXISTS inputs(path TEXT PRIMARY KEY,stamp REAL,data TEXT)")
     async with httpx.AsyncClient(timeout=20) as client:
         path = "scoreboard?dates=" + day.strftime("%Y%m%d")
@@ -96,7 +96,27 @@ async def collect(day, db):
                     and e["competitions"][0]["status"]["type"]["completed"]
                 ):
                     history["summary?event=" + e["id"]] = when
-        boxes = await batch(db, client, history)
+        boxes = {}
+        paths = list(history)
+        for start in range(0, len(paths), 5):
+            if shooting and start:
+                await asyncio.sleep(0.25)
+            group = await batch(db, client, paths[start : start + 5])
+            for path, pair in group.items():
+                # Keep only the fields consumed by train.
+                boxes[path] = []
+                for side in pair:
+                    stats = side["statistics"][0]
+                    athletes = [
+                        dict(athlete={"id": a["athlete"]["id"]}, stats=a["stats"])
+                        for a in stats["athletes"]
+                    ]
+                    boxes[path].append(
+                        dict(
+                            team={"id": side["team"]["id"]},
+                            statistics=[dict(labels=stats["labels"], athletes=athletes)],
+                        )
+                    )
     return teams, games, sources, [(history[p], boxes[p]) for p in sorted(history, key=history.get)]
 
 
@@ -185,7 +205,7 @@ def train(boxes):
     return logs, allowed, totals, appearances
 
 
-def project_team(team, opp, athletes, logs, allowed, cal, recent):
+def project_team(team, opp, athletes, logs, allowed, cal, recent, *, baseline=False):
     players = []
     for a in athletes:
         pid = a["id"]
@@ -219,6 +239,9 @@ def project_team(team, opp, athletes, logs, allowed, cal, recent):
         for p in players
         if p["status"].lower() in ("questionable", "day-to-day", "doubtful", "probable")
     ]
+    if baseline:
+        # The job projects only the all-available scenario. Avoid 2**N allocations.
+        q = []
     factors = {s: matchup(allowed, opp, s) for s in STATS}
     scenarios = []
     for count in range(len(q) + 1):
@@ -252,9 +275,9 @@ def project_team(team, opp, athletes, logs, allowed, cal, recent):
     return dict(team=team, players=players, questionable=q, matchup=factors, scenarios=scenarios)
 
 
-async def run(day):
+async def run(day, *, rotations_only=False):
     with closing(sqlite3.connect(os.getenv("STIG_DB", "stig-slate.sqlite3"), timeout=10)) as db:
-        teams, games, sources, boxes = await collect(day, db)
+        teams, games, sources, boxes = await collect(day, db, shooting=rotations_only)
         logs, allowed, cal, appearances = await asyncio.to_thread(train, boxes)
         if any(not appearances[t] for t in teams):
             raise ValueError("Missing season history for a slate team")
@@ -284,9 +307,13 @@ async def run(day):
                         allowed,
                         cal,
                         appearances[tid][-10:],
+                        baseline=rotations_only,
                     )
                 )
             output["games"].append(sides)
+        if rotations_only:
+            output["calibrationScope"] = "ESPN fallback per-minute rates only"
+            return output
         from .tracking import attach
 
         await attach(output, day, db)

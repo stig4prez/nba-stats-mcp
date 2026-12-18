@@ -86,15 +86,17 @@ async def engine(fn, rows, season, cutoff):
     return result.get("data") or {"error": result.get("error", "No data")}
 
 
-async def predict(rows, season, cutoff, bulk):
+async def predict(rows, season, cutoff, bulk, *, shooting=False):
     token = s._slate_inputs.set(bulk)
     try:
-        ra = await engine(s.get_stig_slate_rankings, rows, season, cutoff)
+        ra = {} if shooting else await engine(s.get_stig_slate_rankings, rows, season, cutoff)
         th = await engine(s.get_stig_three_point_slate, rows, season, cutoff)
     finally:
         s._slate_inputs.reset(token)
+    if shooting and ("error" in th or "players" not in th):
+        raise RuntimeError("Shooting request failed")
     results = {r["player"]: {"minutes": r["minutes"], "missing": {}} for r in rows}
-    for stat in ("REB", "AST", "3PT"):
+    for stat in ("3PT",) if shooting else ("REB", "AST", "3PT"):
         data = th if stat == "3PT" else ra
         for r in data.get("players" if stat == "3PT" else stat.lower(), []):
             target = results[r["player"]]
@@ -149,56 +151,8 @@ async def attach(output, day, db):
     bulk = await inputs(season, cutoff)
     if not bulk["logs"]:
         raise ValueError("NBA logs unavailable. Prior snapshot retained. Retry to resume.")
+    await identify(output, season, bulk)
     teams = sum(output["games"], [])
-    index = defaultdict(dict)
-    codes = {}
-    for pid, log in bulk["logs"].items():
-        r = max(log, key=lambda x: x["GAME_DATE"])
-        code = r["TEAM_ABBREVIATION"]
-        codes[code] = r["TEAM_ID"]
-        index[code, key(r["PLAYER_NAME"])][pid] = "NBA game log"
-    for t in teams:
-        code = CODES.get(t["team"], t["team"])
-        if code not in codes:
-            continue
-        roster = await s.fetch_nba_data(
-            s.NBA_STATS_API + "/commonteamroster", dict(TeamID=str(codes[code]), Season=season)
-        )
-        if roster:
-            for r in unpack(roster["resultSets"][0]):
-                if str(r["TeamID"]) == str(codes[code]):
-                    index[code, key(r["PLAYER"])][str(r["PLAYER_ID"])] = "NBA roster"
-        for p in t["players"]:
-            matches = index[code, key(p["name"])]
-            if len(matches) == 1:
-                p["nba_id"], p["verified_by"] = next(iter(matches.items()))
-    # Inactive players may have no team roster or league game log. Require
-    # an exact NBA bio name and date-of-birth match before attaching an ID.
-    for t in teams:
-        for p in t["players"]:
-            if p.get("nba_id"):
-                continue
-            birth = p.get("birth")
-            if not birth:
-                continue
-            candidates = [
-                pid
-                for pid, name, _ in await s._fetch_player_lookup()
-                if key(name) == key(p["name"])
-            ]
-            if len(candidates) != 1:
-                continue
-            raw = await s.fetch_nba_data(
-                s.NBA_STATS_API + "/commonplayerinfo", {"PlayerID": str(candidates[0])}
-            )
-            if not raw:
-                continue
-            for bio in unpack(raw["resultSets"][0]):
-                if (
-                    key(bio["DISPLAY_FIRST_LAST"]) == key(p["name"])
-                    and str(bio["BIRTHDATE"])[:10] == birth
-                ):
-                    p.update(nba_id=str(bio["PERSON_ID"]), verified_by="NBA bio (team unconfirmed)")
     used = set()
     requests = []
     for t in teams:
@@ -272,3 +226,56 @@ async def attach(output, day, db):
     output.update(
         source="NBA Stats + ESPN", cutoff=cutoff, generated=datetime.now().astimezone().isoformat()
     )
+
+
+async def identify(output, season, bulk):
+    teams = sum(output["games"], [])
+    index = defaultdict(dict)
+    codes = {}
+    for pid, log in bulk["logs"].items():
+        r = max(log, key=lambda x: x["GAME_DATE"])
+        code = r["TEAM_ABBREVIATION"]
+        codes[code] = r["TEAM_ID"]
+        index[code, key(r["PLAYER_NAME"])][pid] = "NBA game log"
+    for t in teams:
+        code = CODES.get(t["team"], t["team"])
+        if code not in codes:
+            continue
+        roster = await s.fetch_nba_data(
+            s.NBA_STATS_API + "/commonteamroster", dict(TeamID=str(codes[code]), Season=season)
+        )
+        if roster:
+            for r in unpack(roster["resultSets"][0]):
+                if str(r["TeamID"]) == str(codes[code]):
+                    index[code, key(r["PLAYER"])][str(r["PLAYER_ID"])] = "NBA roster"
+        for p in t["players"]:
+            matches = index[code, key(p["name"])]
+            if len(matches) == 1:
+                p["nba_id"], p["verified_by"] = next(iter(matches.items()))
+    # Inactive players may have no team roster or league game log. Require
+    # an exact NBA bio name and date-of-birth match before attaching an ID.
+    for t in teams:
+        for p in t["players"]:
+            if p.get("nba_id"):
+                continue
+            birth = p.get("birth")
+            if not birth:
+                continue
+            candidates = [
+                pid
+                for pid, name, _ in await s._fetch_player_lookup()
+                if key(name) == key(p["name"])
+            ]
+            if len(candidates) != 1:
+                continue
+            raw = await s.fetch_nba_data(
+                s.NBA_STATS_API + "/commonplayerinfo", {"PlayerID": str(candidates[0])}
+            )
+            if not raw:
+                continue
+            for bio in unpack(raw["resultSets"][0]):
+                if (
+                    key(bio["DISPLAY_FIRST_LAST"]) == key(p["name"])
+                    and str(bio["BIRTHDATE"])[:10] == birth
+                ):
+                    p.update(nba_id=str(bio["PERSON_ID"]), verified_by="NBA bio (team unconfirmed)")
