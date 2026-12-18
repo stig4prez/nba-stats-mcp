@@ -191,24 +191,33 @@ def project_team(team, opp, athletes, logs, allowed, cal, recent):
         pid = a["id"]
         injury = next(iter(a.get("injuries", [])), {})
         status = injury.get("status", "Unlisted")
+        report = a.get("official")
+        if report:
+            status = report
         log = logs[pid]
         players.append(
             dict(
                 id=pid,
                 name=a["displayName"],
+                birth=(a.get("dateOfBirth") or "")[:10],
                 status=status,
+                injury_source="NBA 7:15pm ET" if report else "ESPN",
                 games=len(log),
                 weight=mean(r["MIN"] for r in log[-10:])
                 * (2 + sum(pid in game for game in recent))
                 / (2 + len(recent))
                 if log
-                else (5 if status.lower() in ("questionable", "day-to-day", "doubtful") else 0),
+                else (
+                    5
+                    if status.lower() in ("questionable", "day-to-day", "doubtful", "probable")
+                    else 0
+                ),
             )
         )
     q = [
         p["id"]
         for p in players
-        if p["status"].lower() in ("questionable", "day-to-day", "doubtful")
+        if p["status"].lower() in ("questionable", "day-to-day", "doubtful", "probable")
     ]
     factors = {s: matchup(allowed, opp, s) for s in STATS}
     scenarios = []
@@ -252,6 +261,16 @@ async def run(day):
         output = dict(
             date=day.isoformat(), source="ESPN", boxes=len(boxes), calibration=cal, games=[]
         )
+        if day.isoformat() == "2026-12-18":
+            output["injuryReport"] = (
+                "NBA injury report Dec 17, 2026 at 7:15 PM ET, supplemented by ESPN."
+            )
+            report = json.loads(Path(__file__).with_name("injuries_20261218.json").read_text())
+            for tid in teams:
+                for a in sources[f"teams/{tid}/roster"]["athletes"]:
+                    entry = report.get(a["id"])
+                    if entry and entry[0] == a["displayName"]:
+                        a["official"] = entry[1]
         for game in games:
             sides = []
             for t, o in (game, game[::-1]):
@@ -268,6 +287,10 @@ async def run(day):
                     )
                 )
             output["games"].append(sides)
+        from .tracking import attach
+
+        await attach(output, day, db)
+        output["calibrationScope"] = "ESPN fallback per-minute rates only"
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS slates(day TEXT PRIMARY KEY,data TEXT)")
             db.execute(
@@ -280,60 +303,7 @@ def dashboard(data):
     return TEMPLATE.replace("__DATA__", json.dumps(data, allow_nan=False).replace("<", "\\u003c"))
 
 
-TEMPLATE = """<!doctype html><html lang=en><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>STIG · Full slate</title>
-<style>
-body{margin:0;background:#091322;color:#edf5ff;font:16px system-ui;font-variant-numeric:tabular-nums}
-main{max-width:1040px;margin:auto;padding:4vw}b,summary{color:#65e4cc}h1{font-size:clamp(28px,5vw,54px);margin:8px 0}
-p,small,th{color:#abbbd1}select,input,button{font:inherit;background:#192a42;color:inherit;border:1px solid #40516b;border-radius:8px;padding:9px;margin:4px}
-button,summary,select{cursor:pointer}button[aria-pressed=true]{color:#77f5cd;border-color:#46bcaf}
-section{background:#101f34;padding:16px;margin:18px 0;border-radius:14px;overflow:auto}
-table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
-td,th{padding:9px;border-bottom:1px solid #24344b}td:first-child,th:first-child{text-align:left}
-tr:hover{background:#1f3350}h2{margin:4px}small{display:block;margin:8px 0}
-</style><main><b>STIG / NBA</b><h1>Full slate</h1><p id=meta></p>
-<select id=game aria-label="Game"><option value="">All games</option></select>
-<select id=sort aria-label="Rank by"></select>
-<input id=search placeholder="Find a player" aria-label="Find a player">
-<p>Toggle uncertain players to recalculate their team’s rotation. A dash indicates no qualifying history.</p>
-<details><summary>Model and calibration</summary><p id=notes></p></details>
-<div id=board></div></main><script>
-const data=__DATA__, $=id=>document.getElementById(id), out=new Set(), stats=['MIN','REB','AST','3PT'];
-function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
-$('meta').textContent=data.date+' · '+data.games.length+' games · ESPN roster snapshot · '+data.boxes+' prior games';
-$('notes').textContent='Season and recent per-minute rates, opponent allowances and historical bias correction conditional on minutes. 3PT means made threes. Day-to-day players default to IN. Uncertain players without history get a provisional five-minute weight when IN. '+Object.entries(data.calibration).map(([s,c])=>s+' ×'+c.factor.toFixed(3)+' ('+c.n+' samples)').join(' · ');
-data.games.forEach((pair,i)=>$('game').add(new Option(pair.map(t=>t.team).join(' @ '),i)));
-stats.forEach(s=>$('sort').add(new Option('Rank by '+s,s)));
-function draw(){
- $('board').replaceChildren();
- data.games.forEach((pair,i)=>{
- if($('game').value && Number($('game').value)!==i)return;
- pair.forEach((t,j)=>{
- const byId=Object.fromEntries(t.players.map(p=>[p.id,p]));
- const scenario=t.scenarios.find(x=>t.questionable.every(id=>out.has(id)===x.out.includes(id)));
- const rows=scenario.rows.filter(r=>byId[r.id].name.toLowerCase().includes($('search').value.toLowerCase()));
- if(!rows.length)return;
- const box=add($('board'),'section','');
- add(box,'h2',t.team+(j?' vs ':' @ ')+pair[1-j].team+' · '+scenario.rows.reduce((a,r)=>a+r.MIN,0)+' min');
- add(box,'small','Opponent adjustment   '+Object.entries(t.matchup).map(([s,f])=>s+' ×'+f.toFixed(2)).join('   /   '));
- t.questionable.forEach(id=>{
- const btn=add(box,'button',byId[id].name+(out.has(id)?' · OUT':' · IN'));
- btn.setAttribute('aria-pressed',!out.has(id));btn.onclick=()=>{if(out.has(id))out.delete(id);else out.add(id);draw()};
- });
- const table=add(box,'table',''),head=add(table,'tr','');
- ['Player','Report','GP',...stats].forEach(s=>add(head,'th',s));
- const key=$('sort').value;
- rows.sort((a,b)=>b[key]-a[key]).forEach(r=>{
- const p=byId[r.id],tr=add(table,'tr','');
- [p.name,p.status,p.games,...stats.map(s=>r[s]??'—')].forEach(v=>add(tr,'td',v));
- });
- });
- });
- if(!$('board').children.length)$('board').textContent='No matching players';
-}
-['game','sort','search'].forEach(id=>$(id).oninput=draw);draw()
-</script></html>"""
+TEMPLATE = Path(__file__).with_name("dashboard.html").read_text(encoding="utf8")
 
 
 def saved(day):

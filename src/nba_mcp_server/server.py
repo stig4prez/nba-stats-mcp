@@ -408,6 +408,7 @@ async def _fetch_nba_data_original(url: str, params: Optional[dict] = None) -> O
 
  
 # STIG upstream resilience: exact-query disk cache, bounded and opt-in stale fallback.
+_slate_inputs = contextvars.ContextVar("slate_inputs", default=None)
 _stig_sources = contextvars.ContextVar("stig_sources", default=None)
 _stig_breaker_until = 0.0
 _stig_gate = asyncio.Lock()
@@ -441,6 +442,10 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
     global _stig_breaker_until
     if not url.startswith(NBA_STATS_API + "/"):
         return await _fetch_nba_data_original(url, params)
+    bulk = _slate_inputs.get()
+    if bulk and bulk.get("window_start") and params and params.get("LastNGames") and url.endswith(("/leaguedashptstats", "/leaguedashplayerptshot")):
+        # Historical replay must bound both ends of the recent window.
+        params = dict(params, LastNGames=0, DateFrom=bulk["window_start"])
     key = hashlib.sha256(_cache_key(url, params).encode()).hexdigest()
     sources = _stig_sources.get()
     def record(kind, ts=None):
@@ -2389,7 +2394,7 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
                     projection = minutes*opportunity*conversion*factor
                     line = p.get(stat+"_line")
                     mkb = p.get("mkb_"+stat)
-                    row = {"player": name, "minutes": minutes, "projection": round(projection,3), "line": line, "mkb": mkb, "opportunities_per_minute": round(opportunity,4), "conversion": round(conversion,4), "recent_weight": w, "factor": factor, "factor_supplied": stat+"_factor" in p, "recent_tracking_source":source}
+                    row = {"player": name, "minutes": minutes, "projection": round(projection,3), "line": line, "mkb": mkb, "opportunities_per_minute": round(opportunity,4), "conversion": round(conversion,4), "recent_weight": w, "factor": factor, "factor_supplied": stat+"_factor" in p, "recent_tracking_source":source, "season_chances":a[chances], "recent_chances":b[chances]}
                     if line is not None:
                         line = float(line)
                         if not math.isfinite(line) or line < 0:
@@ -2481,6 +2486,7 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 for row in rows:
                     key = str(row["PLAYER_NAME"]).strip().casefold()
                     index.setdefault(key, {})[group] = row
+                    index.setdefault(str(row["PLAYER_ID"]), {})[group] = row
             return index
         async def safe_tracking(n):
             try:
@@ -2519,6 +2525,7 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     if gp <= 0 or not 0 <= makes <= attempts:
                         raise ValueError("Invalid tracking totals")
                     return attempts, makes, gp
+                mismatch = None
                 source = "tracking_cross_checked"
                 try:
                     aa, am, ag = totals(a)
@@ -2528,7 +2535,8 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                         raise ValueError("Tracking player ID mismatch")
                     sm = await _stig_matched_minutes(pid, args["season"], date_to, ag, aa, am, True)
                     rm = await _stig_matched_minutes(pid, args["season"], date_to, bg, ba, bm)
-                except (ValueError, KeyError, TypeError, StopIteration):
+                except (ValueError, KeyError, TypeError, StopIteration) as exc:
+                    mismatch = str(exc)
                     source = "box_score_fallback"
                     pid = str((await _resolve_player(name))[0])
                     sm = await _stig_matched_minutes(pid, args["season"], date_to, None, 0, 0, True, fallback=True)
@@ -2644,7 +2652,7 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
                     pace_multiplier=float(p.get("pace_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
                 row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
-                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": len(styles) == 2, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
+                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "fallback_reason": mismatch, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": len(styles) == 2, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
                 for field in ("line", "mkb"):
                     if p.get(field) is not None:
                         value = float(p[field])
@@ -2664,7 +2672,11 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
 async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=False, fallback=False):
     params = {"PlayerID": pid, "Season": season, "SeasonType": "Regular Season",
               "DateFrom": "", "DateTo": _assist_cutoff(date_to), "LeagueID": "00"}
-    rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog", params), "GAME_DATE")
+    bulk = _slate_inputs.get()
+    if bulk is not None:
+        rows = bulk["logs"].get(str(pid), [])
+    else:
+        rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog", params), "GAME_DATE")
     def game_date(row):
         for fmt in ("%b %d, %Y", "%Y-%m-%d", "%m/%d/%Y"):
             try:
@@ -2701,6 +2713,9 @@ async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=
 
 
 async def _stig_zone_profile(pid, season, date_to):
+    bulk = _slate_inputs.get()
+    if bulk is not None:
+        return bulk["zones"][str(pid)]
     params = {"PlayerID": pid, "TeamID": 0, "Season": season, "SeasonType": "Regular Season",
               "ContextMeasure": "FGA", "LeagueID": "00", "DateTo": _assist_cutoff(date_to),
               "DateFrom": "", "GameID": "", "LastNGames": 0, "Month": 0, "OpponentTeamID": 0,

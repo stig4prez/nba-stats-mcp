@@ -1,0 +1,151 @@
+<!doctype html><html lang=en><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>STIG · Full slate</title>
+<style>
+body{margin:0;background:#091322;color:#edf5ff;font:16px system-ui;font-variant-numeric:tabular-nums}
+main{max-width:1240px;margin:auto;padding:4vw}b,summary{color:#65e4cc}h1{font-size:clamp(28px,5vw,54px);margin:8px 0}
+p,small,th{color:#abbbd1}select,input,button{font:inherit;background:#192a42;color:inherit;border:1px solid #40516b;border-radius:8px;padding:9px;margin:4px}
+button,summary,select{cursor:pointer}button[aria-pressed=true]{color:#77f5cd;border-color:#46bcaf}
+section{background:#101f34;padding:16px;margin:18px 0;border-radius:14px;overflow:auto}
+table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
+td,th{padding:9px;border-bottom:1px solid #24344b}td:first-child,th:first-child{text-align:left}
+tr:hover{background:#1f3350}h2{margin:4px}small{display:block;margin:8px 0}
+</style><main><b>STIG / NBA</b><h1>Full slate</h1><p id=meta></p>
+<select id=game aria-label="Game"><option value="">All games</option></select>
+<select id=team aria-label="Team"></select><select id=player aria-label="Player"></select>
+<input id=search placeholder="Find a player" aria-label="Search">
+<p><select id=sort aria-label="Category"><option>REB</option><option>AST</option><option>3PT</option><option>MIN</option></select>
+<label>At least <input id=line type=number min=1 max=40 value=5 style="width:4em"></label>
+<button id=reset>Reset rotations</button></p>
+<details><summary>Sources, assumptions and odds</summary>
+<p id=notes></p>
+<p>Uncertain players start IN. Toggle to switch scenario and clear that team's manual minutes. Editing minutes redistributes the balance among teammates. The original engines supply baseline means. Changed minutes scale those means proportionally. Made threes use STIG simulation tails for unchanged minutes through 7+. Other lines use an illustrative Poisson approximation. Odds are decimal, before margin. These probabilities are uncalibrated. Dashes indicate missing data or unavailable lines.</p>
+<p>Click a player's name for NBA identity, opportunity totals, shot zones, defender splits and fallback reasons. An asterisk marks a fallback in any category. MC means simulation and Pois means Poisson. The selected category determines the source column and leaderboard.</p></details>
+<section><h2 id=title></h2><div id=leaders></div></section>
+<div id=board></div></main><script>
+const data=__DATA__, $=id=>document.getElementById(id), out=new Set(), edits=new Map();
+function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+const teams=data.games.flat();
+$('meta').textContent=data.date+' · '+data.games.length+' games · '+teams.reduce((n,t)=>n+t.players.length,0)+' players · '+data.source;
+$('notes').textContent='NBA cutoff '+(data.cutoff||'unavailable')+' · '+data.boxes+' ESPN games for rotations and opponent factors · '+(data.generated||'Legacy snapshot')+'. '+(data.injuryReport||'ESPN roster statuses.');
+data.games.forEach((pair,i)=>$('game').add(new Option(pair.map(t=>t.team).join(' @ '),i)));
+function options(id,items,label){
+ const el=$(id);el.replaceChildren(new Option(label,''));
+ for(const [name,value] of items)el.add(new Option(name,value));
+}
+function gameTeams(){return $('game').value===''?teams:data.games[+$('game').value]}
+function selected(){return gameTeams().filter(t=>!$('team').value||$('team').value===t.team)}
+function players(){options('player',selected().flatMap(t=>t.players.map(p=>[p.name,p.id])).sort(),'All players')}
+function games(){options('team',gameTeams().map(t=>[t.team,t.team]).sort(),'All teams');players()}
+function status(t,p){return t.questionable.includes(p.id)?!out.has(p.id):!['out','suspended','out for season'].includes(p.status.toLowerCase())}
+function rotation(t){
+ const scenario=t.scenarios.find(x=>t.questionable.every(id=>out.has(id)===x.out.includes(id)));
+ const mins=new Map(scenario.rows.map(r=>[r.id,r.MIN]));
+ let free=t.players.filter(p=>status(t,p)&&!edits.has(p.id)&&p.weight>0);
+ let remaining=240;
+ for(const p of t.players)if(edits.has(p.id)){mins.set(p.id,edits.get(p.id));remaining-=edits.get(p.id)}
+ if(remaining<0||remaining>48*free.length)return null;
+ if(!t.players.some(p=>edits.has(p.id)))return mins;
+ while(free.length){
+  const scale=remaining/free.reduce((s,p)=>s+p.weight,0);
+  const cap=free.filter(p=>p.weight*scale>=48);
+  if(cap.length){for(const p of cap){mins.set(p.id,48);remaining-=48}free=free.filter(p=>!cap.includes(p));continue}
+  for(const p of free){const m=Math.floor(scale*p.weight);mins.set(p.id,m);remaining-=m}
+  const frac=p=>scale*p.weight-mins.get(p.id);
+  for(const p of free.sort((a,b)=>frac(b)-frac(a)).slice(0,remaining))mins.set(p.id,mins.get(p.id)+1);
+  break;
+ }
+ return mins;
+}
+function tail(mean,k){
+ let term=Math.exp(-mean),sum=term;
+ for(let i=1;i<k;i++){term*=mean/i;sum+=term}
+ return Math.max(0,1-sum)
+}
+function inspectPlayer(p){
+ const m=p.model||{},three=m['3PT'];
+ const lines=['ESPN '+p.id+' · NBA '+(p.nba_id||'unverified')+' · '+(p.verified_by||'No verified match'),p.injury_source||'ESPN'];
+ for(const [stat,label] of [['REB','Rebound chances'],['AST','Potential assists'],['3PT','3PA']]){
+  const r=m[stat];
+  lines.push(label+' · '+(r?r.season+' season / '+r.recent+' recent':(m.missing?.[stat]||'Missing')));
+ }
+ if(three){
+  if(three.reason)lines.push('Fallback · '+three.reason);
+  lines.push('Zones and distance · attempts / makes');
+  for(const [label,group] of [['Zones',three.zones],['Season distance',three.distance],['Recent distance',three.recent_distance]]){
+   lines.push(label+' · '+(Object.entries(group||{}).map(([k,v])=>k+' '+v.join('/')).join(' · ')||'Missing'));
+  }
+  lines.push('Missing adjustments · '+(three.missing_adjustments.join(', ')||'None'));
+ }
+ return lines.join('\n')
+}
+function draw(){
+ const stat=$('sort').value,k=Math.max(1,Math.min(40,Math.round(+$('line').value||1))),rank=[];
+ $('line').disabled=stat==='MIN';
+ $('board').replaceChildren();
+ for(const t of selected()){
+  const mins=rotation(t),base=t.scenarios[0].rows;
+  const rows=t.players.flatMap((p,i)=>{
+   if(($('player').value&&$('player').value!==p.id)||!p.name.toLowerCase().includes($('search').value.toLowerCase()))return [];
+   const minutes=mins.get(p.id),model=p.model||{};
+   function value(s){
+    if(s==='MIN')return minutes;
+    if(model[s])return model[s].mean*minutes/model.minutes;
+    const r=base[i];
+    return r[s]==null?null:r.MIN?r[s]*minutes/r.MIN:minutes?null:0
+   }
+   const avg=value(stat),sim=stat==='3PT'&&minutes===model.minutes&&k<=7&&model[stat];
+   const prob=avg==null||stat==='MIN'||!minutes?null:sim?sim.prob[k+'+']:tail(avg,k);
+   const source=stat==='MIN'?'Rotation':model[stat]?.source||p.fallback?.[stat]||'Legacy box fallback';
+   const row={p,minutes,value,avg,prob,source,sim,team:t.team};
+   if(minutes&&avg!=null)rank.push(row);
+   return [row];
+  });
+  if(!rows.length)continue;
+  const pair=data.games.find(g=>g.includes(t)),j=pair.indexOf(t),box=add($('board'),'section','');
+  add(box,'h2',t.team+(j?' vs ':' @ ')+pair[1-j].team+' · '+[...mins.values()].reduce((a,b)=>a+b,0)+' min');
+  add(box,'small','Opponent adjustment · '+Object.entries(t.matchup).map(([s,f])=>s+' ×'+f.toFixed(2)).join(' / '));
+  for(const id of t.questionable){
+   const btn=add(box,'button',t.players.find(p=>p.id===id).name+(out.has(id)?' · OUT':' · IN'));
+   btn.setAttribute('aria-pressed',!out.has(id));btn.onclick=()=>{t.players.forEach(p=>edits.delete(p.id));if(out.has(id))out.delete(id);else out.add(id);draw()};
+  }
+  const table=add(box,'table',''),head=add(table,'tr','');
+  ['Player','Report','GP','MIN','REB','AST','3PA','3PT',stat+' source',stat==='MIN'?'—':k+'+','Fair odds'].forEach(s=>add(head,'th',s));
+  for(const {p,minutes,value,prob,source,sim} of rows.sort((a,b)=>(b.avg??-1)-(a.avg??-1))){
+   const tr=add(table,'tr',''),details=add(add(tr,'td',''),'details','');
+   add(details,'summary',p.name);
+   const info=add(details,'small',inspectPlayer(p));info.style.cssText='white-space:pre-wrap;width:300px';
+   add(tr,'td',p.status);add(tr,'td',p.games);
+   const input=add(add(tr,'td',''),'input','');
+   Object.assign(input,{type:'number',min:0,max:48,value:minutes,disabled:!status(t,p)});
+   input.setAttribute('aria-label',p.name+' minutes');input.style.width='4em';
+   if(edits.has(p.id))input.style.borderColor='#65e4cc';
+   input.onchange=()=>{
+    const before=edits.get(p.id);
+    if(input.value==='')edits.delete(p.id);else if(input.checkValidity())edits.set(p.id,+input.value);else{input.reportValidity();input.value=minutes;return}
+    if(!rotation(t)){if(before===undefined)edits.delete(p.id);else edits.set(p.id,before);alert('Release another minute edit to keep 240 minutes.')}
+    draw()
+   };
+   const attempts=p.model?.['3PT']?.attempts;
+   for(const category of ['REB','AST','3PA','3PT']){
+    const v=category==='3PA'?(attempts==null?null:attempts*minutes/p.model.minutes):value(category);
+    const model=p.model?.[category==='3PA'?'3PT':category];
+    const cell=add(tr,'td',v==null?'—':v.toFixed(2)+(model?.source==='STIG tracking'?'':'*'));
+    cell.title=model?.source||p.fallback?.[category]||'Missing';
+   }
+   const tag=add(tr,'td',source);if(source.includes('fallback')||source==='Missing')tag.style.color='#ffd08c';
+   add(tr,'td',prob==null?'—':(100*prob).toFixed(1)+'% '+(sim?'MC':'Pois'));
+   add(tr,'td',prob>0?(1/prob).toFixed(2):'—');
+  }
+ }
+ $('title').textContent=stat+' leaders · filtered slate';
+ $('leaders').replaceChildren();
+ for(const [i,r] of rank.sort((a,b)=>b.avg-a.avg).slice(0,10).entries())add($('leaders'),'small',(i+1)+'. '+r.p.name+' · '+r.team+' · '+r.avg.toFixed(2)+' · '+r.source);
+ if(!$('board').children.length)$('board').textContent='No matching players';
+}
+$('game').oninput=()=>{games();draw()};$('team').oninput=()=>{players();draw()};
+$('sort').oninput=()=>{$('line').value=({REB:5,AST:4,'3PT':2,MIN:1})[$('sort').value];draw()};
+for(const id of ['player','search','line'])$(id).oninput=draw;
+$('reset').onclick=()=>{edits.clear();out.clear();draw()};
+games();draw()
+</script></html>
