@@ -49,28 +49,134 @@ def _unique(pairs):
     return {pid: next(iter(values.values())) for pid, values in names.items() if len(values) == 1}
 
 
+# A field name can itself contain a credential or personally identifying data.
+# Only emit fixed schema labels, never record values or dynamic map keys.
+_SCHEMA_FIELDS = frozenset(
+    """
+data result results response items records players player athletes roster teams participants
+playerId player_id id playerName player_name name fullName full_name firstName lastName
+first_name last_name shortName displayName default en names translations language
+teamId teamName participantId participantName sportId tournamentId fixtureId statusId
+participant1Id participant2Id participant1Name participant2Name startTime trueStartTime
+hasOdds statusName bookmakerOdds bookmakers markets outcomes odds active price createdAt
+limit exchangeMeta marketId outcomeId updatedAt pagination page count total error code
+changedAt bookmakerChangedAt priceAmerican priceFractional mainLine marketActive suspended
+bookmakerIsActive bookmakerFixtureId bookmakerMarketId bookmakerOutcomeId
+message details success metadata
+""".split()
+)
+
+
+def response_shape(payload):
+    """Bound both the depth and the total number of sample fields returned."""
+    budget = 80
+
+    def describe(value, depth):
+        nonlocal budget
+        budget -= 1
+        if isinstance(value, dict):
+            fields = {}
+            for key, child in value.items():
+                label = (
+                    key
+                    if key in _SCHEMA_FIELDS
+                    else ("<id>" if str(key).isdecimal() else "<other>")
+                )
+                if label not in fields:
+                    fields[label] = child
+                if len(fields) >= 32:
+                    break
+            shape = {"type": "object", "keys": list(fields)}
+            if depth and budget > 0:
+                sample = {}
+                for label, child in fields.items():
+                    if budget <= 0:
+                        break
+                    sample[label] = describe(child, depth - 1)
+                shape["sample"] = sample
+            return shape
+        if isinstance(value, list):
+            shape = {"type": "array", "length": len(value)}
+            if value and depth and budget > 0:
+                shape["sample"] = describe(value[0], depth - 1)
+            return shape
+        return {
+            str: "string",
+            int: "number",
+            float: "number",
+            bool: "boolean",
+            type(None): "null",
+        }.get(type(value), "unknown")
+
+    return describe(payload, 10)
+
+
+def _player_names(record):
+    for field in ("playerName", "player_name", "fullName", "full_name", "name"):
+        name = record.get(field)
+        if isinstance(name, dict):
+            name = name.get("en") or name.get("default")
+        if isinstance(name, str) and normalize(name):
+            yield name
+            return
+    for first, last in (("firstName", "lastName"), ("first_name", "last_name")):
+        parts = [record.get(first), record.get(last)]
+        if all(isinstance(s, str) and s.strip() for s in parts):
+            yield " ".join(s.strip() for s in parts)
+            return
+
+
+def _directory_pairs(node, depth=0):
+    """Only use IDs tied to a player record. Never reuse a team or array index."""
+    if depth > 6:
+        return
+    if isinstance(node, list):
+        for record in node:
+            if isinstance(record, dict):
+                yield from _directory_pairs(record, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+    for field in ("players", "data", "results", "items", "records"):
+        if isinstance(node.get(field), (dict, list)):
+            yield from _directory_pairs(node[field], depth + 1)
+            return
+    if (
+        "playerId" in node
+        or "player_id" in node
+        or ("id" in node and ("playerName" in node or "player_name" in node))
+    ):
+        yield from _record_pairs(None, node)
+        return
+    for pid, record in node.items():
+        if not str(pid).isdecimal():
+            continue
+        if isinstance(record, str):
+            yield pid, record
+        elif isinstance(record, dict):
+            if "players" in record:
+                yield from _directory_pairs(record["players"], depth + 1)
+            else:
+                yield from _record_pairs(pid, record)
+        elif isinstance(record, list):
+            yield from _directory_pairs(record, depth + 1)
+
+
+def _record_pairs(pid, record):
+    ids = {str(record[k]) for k in ("playerId", "player_id") if k in record}
+    if pid is not None:
+        ids.add(str(pid))
+    if "id" in record and ("playerName" in record or "player_name" in record):
+        ids.add(str(record["id"]))
+    if len(ids) == 1:
+        player_id = ids.pop()
+        for name in _player_names(record):
+            yield player_id, name
+
+
 def directory(data):
-    """Accept explicit player IDs only. Never infer IDs from list positions or teams."""
-    if isinstance(data, dict) and "players" in data:
-        data = data["players"]
-    if isinstance(data, list):
-        items = ((None, p) for p in data)
-    elif isinstance(data, dict):
-        items = data.items()
-    else:
-        raise ValueError
-    pairs = []
-    for pid, player in items:
-        if isinstance(player, dict):
-            explicit = player.get("playerId")
-            if explicit is not None:
-                if pid is not None and str(pid) != str(explicit):
-                    continue
-                pid = explicit
-            player = player.get("playerName") or player.get("name")
-        pairs.append((pid, player))
-    result = _unique(pairs)
-    if data and not result:
+    result = _unique(_directory_pairs(data))
+    if not result and data not in ([], {}, {"players": []}, {"players": {}}):
         raise ValueError
     return result
 

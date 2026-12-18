@@ -99,7 +99,12 @@ def _get(endpoint, params, key, diagnostic=None):
                 _cache[identity] = (expires, compressed)
                 if diagnostic is not None:
                     diagnostic["cacheHit"] = True
-                return json.loads(gzip.decompress(compressed))
+                cached = json.loads(gzip.decompress(compressed))
+                if endpoint in ("players", "odds"):
+                    if diagnostic is not None:
+                        diagnostic["responseSchema"] = cached["schema"]
+                    return cached["names"]
+                return cached
         delay = _next_call.get(endpoint, 0) - now
         if delay > 0:
             time.sleep(delay)
@@ -109,6 +114,10 @@ def _get(endpoint, params, key, diagnostic=None):
                 diagnostic["httpStatus"] = 200
         finally:
             _next_call[endpoint] = time.monotonic() + (5 if historical else 0.5)
+        if endpoint in ("players", "odds"):
+            schema = nhl_results.response_shape(data)
+            if diagnostic is not None:
+                diagnostic["responseSchema"] = schema
         if endpoint == "players":
             try:
                 if key in json.dumps(data, ensure_ascii=False):
@@ -131,7 +140,8 @@ def _get(endpoint, params, key, diagnostic=None):
             if not isinstance(data.get("bookmakerOdds"), dict):
                 raise ResearchError("missing_bookmaker_odds")
             data = nhl_results.identities(data)
-            raw = json.dumps(data)
+        if endpoint in ("players", "odds"):
+            raw = json.dumps({"names": data, "schema": schema})
         ttl = 259200 if historical or endpoint in ("players", "odds", "settlements") else 900
         _cache[identity] = (time.monotonic() + ttl, gzip.compress(raw.encode(), compresslevel=1))
         while len(_cache) > 16:
@@ -286,7 +296,9 @@ def research_records(key, game, books):
         key,
     )
     result = _extract(game, catalog, books, history)
-    return result, enrich(key, result)
+    records = enrich(key, result)
+    result["identityLookup"]["historySchema"] = nhl_results.response_shape(history)
+    return result, records
 
 
 def _research(key, game, books):

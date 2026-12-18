@@ -35,6 +35,8 @@ def test_directory_transport_and_cache(data, monkeypatch):
     response.read.return_value = json.dumps(data).encode()
     diagnostic = {}
     assert nhl._names(KEY, "example", {"42"}, [], diagnostic) == {"42": "Example Skater"}
+    schema = diagnostic["attempts"][0].pop("responseSchema")
+    assert schema == nhl_results.response_shape(data)
     assert diagnostic["attempts"] == [
         dict(endpoint="/v4/players", httpStatus=200, cacheHit=False, resolved=1, availableNames=1)
     ]
@@ -153,3 +155,126 @@ async def test_live_devils_red_wings_identity():
     diagnostic = game["identityLookup"]
     assert diagnostic["resolved"] > 0, diagnostic
     assert diagnostic["matchedObservations"] > 0, diagnostic
+
+
+def test_schema_survives_both_http_200_failures(monkeypatch):
+    # Reproduce the observed error pair without assuming an unseen directory payload.
+    monkeypatch.setattr(
+        nhl,
+        "_fetch",
+        Mock(
+            side_effect=[
+                {
+                    "data": [
+                        {"participantId": 234, "name": "not a player", "private-field": "hidden"}
+                    ]
+                },
+                {"fixtureId": FIXTURE, "statusId": 2, "hasOdds": False},
+            ]
+        ),
+    )
+    diag = {}
+    ids = {str(i) for i in range(1, 36)}
+    assert not nhl._names(KEY, FIXTURE, ids, [], diag)
+    assert diag["unresolved"] == 35
+    directory, odds = diag["attempts"]
+    assert directory["httpStatus"] == odds["httpStatus"] == 200
+    assert directory["reason"] == "invalid_player_directory"
+    assert odds["reason"] == "missing_bookmaker_odds"
+    sample = directory["responseSchema"]["sample"]["data"]
+    assert sample["type"] == "array"
+    assert sample["sample"]["sample"]["participantId"] == "number"
+    assert odds["responseSchema"]["keys"] == ["fixtureId", "statusId", "hasOdds"]
+    assert all(
+        v not in json.dumps(diag) for v in ["private-field", "hidden", "not a player", FIXTURE]
+    )
+
+
+def test_schema_masks_dynamic_fields_and_secrets(monkeypatch):
+    data = {"players": {"1117331": {"playerName": KEY, KEY: {"apiKey": KEY}, "token": KEY}}}
+    monkeypatch.setattr(nhl, "_fetch", Mock(return_value=data))
+    diag = {}
+    assert not nhl._names(KEY, FIXTURE, {"1117331"}, [], diag)
+    text = json.dumps(diag)
+    for secret in (KEY, "apiKey", "1117331", "token"):
+        assert secret not in text
+    assert "<id>" in text and "<other>" in text
+
+
+def test_documented_odds_and_history_shapes():
+    # Field subsets from https://oddspapi.io/docs/get-odds and /get-historical-odds.
+    current = {
+        "active": True,
+        "changedAt": "2026-04-13T09:00:11.194Z",
+        "limit": 125,
+        "playerName": None,
+        "price": 4.01,
+        "priceAmerican": "301",
+        "mainLine": False,
+    }
+    historical = [
+        {
+            "createdAt": "2025-04-16T21:12:10.506331+00:00",
+            "price": 9.11,
+            "limit": 1191.25,
+            "active": False,
+            "exchangeMeta": None,
+        }
+    ]
+    for root, mid, oid, record in (
+        ("bookmakerOdds", "10286", "10287", current),
+        ("bookmakers", "101", "101", historical),
+    ):
+        market = {"outcomes": {oid: {"players": {"0": record}}}}
+        payload = {
+            "fixtureId": "id1000001761301153",
+            root: {"pinnacle+30": {"markets": {mid: market}}},
+        }
+        assert nhl_results.identities(payload) == {}
+        shape = nhl_results.response_shape(payload)
+        for field in (root, "<other>", "markets", "<id>", "outcomes", "<id>", "players", "<id>"):
+            shape = shape["sample"][field]
+        if root == "bookmakers":
+            assert shape["type"] == "array"
+            assert shape["sample"]["sample"]["createdAt"] == "string"
+        else:
+            assert shape["sample"]["playerName"] == "null"
+
+
+def test_directory_wrappers_and_cache(monkeypatch):
+    # Synthetic parser cases, separate from the published odds examples.
+    payload = {
+        "data": {
+            "players": [
+                {"playerId": 42, "firstName": "Example", "lastName": "One"},
+                {"player_id": "43", "player_name": {"en": "Example Two"}},
+                {"id": 44, "playerName": "Example Three"},
+                {"participantId": 45, "name": "Wrong namespace"},
+            ]
+        }
+    }
+    fetch = Mock(return_value=payload)
+    monkeypatch.setattr(nhl, "_fetch", fetch)
+    first, second = {}, {}
+    assert nhl._names(KEY, "example", {"42"}, [], first) == {"42": "Example One"}
+    assert nhl._names(KEY, "other", {"43", "44"}, [], second) == {
+        "43": "Example Two",
+        "44": "Example Three",
+    }
+    assert first["attempts"][0]["responseSchema"] == second["attempts"][0]["responseSchema"]
+    assert second["attempts"][0]["cacheHit"]
+    assert fetch.call_count == 1
+    assert "45" not in nhl_results.directory(payload)
+
+
+def test_batch_schema_samples_leave_cached_diagnostics_intact():
+    lookup = {
+        "historySchema": {"type": "object"},
+        "attempts": [{"endpoint": "/v4/players", "responseSchema": {"type": "array"}}],
+    }
+    details = [{"identityLookup": lookup}, {"identityLookup": lookup}]
+    nhl_study._compact_schemas(details)
+    assert details[0]["identityLookup"] == lookup
+    assert "historySchema" not in details[1]["identityLookup"]
+    assert "responseSchema" not in details[1]["identityLookup"]["attempts"][0]
+    assert "responseSchema" in lookup["attempts"][0]

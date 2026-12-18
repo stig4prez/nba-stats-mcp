@@ -422,6 +422,20 @@ A null HTTP status means a cache hit or a failure before response headers arrive
 `studyCacheHit` indicates a replay of the original study diagnostics. A successful HTTP
 response with missing IDs does not establish a player match.
 
+For a single game, inspect `identityLookup.historySchema` and each attempt’s
+`responseSchema`. These report JSON types, allowlisted field names and a bounded
+sample of nested structure. Dynamic keys appear as `<id>` or `<other>` and scalar
+values are omitted. Batches retain the first sample per endpoint and failure reason.
+
+The [historical response](https://oddspapi.io/docs/get-historical-odds) maps player IDs
+to arrays of price updates. The entry ID identifies an update, not a skater.
+[Current odds](https://oddspapi.io/docs/get-odds) can contain `playerName` inside a
+player pricing object. The [OddsPapi FAQ](https://oddspapi.io/docs/faq) says finished
+games have no current odds and player props are currently unsettled. A missing
+`bookmakerOdds` on a finished game can therefore be expected. The public v4 docs
+do not specify a separate historical player directory. Participant IDs are never
+substituted for player IDs. Resolved names alone do not qualify a price for grading.
+
 The server matches the scheduled UTC time and
 both teams against NHL scores, then joins [gamecenter roster names](https://api-web.nhle.com/v1/gamecenter/2026020496/play-by-play)
 and [box scores](https://api-web.nhle.com/v1/gamecenter/2026020496/boxscore)
