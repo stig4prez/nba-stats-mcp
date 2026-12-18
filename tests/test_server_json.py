@@ -35,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 33
+        assert len(tools) == 34
 
 
 class TestNameResolution:

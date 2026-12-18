@@ -38,7 +38,8 @@ from typing import Any, Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from mcp.types import TextContent
+from mcp.types import TextContent, ToolAnnotations
+from nba_mcp_server.oddspapi import check_oddspapi_account
 
 # Configure logging
 log_level = os.getenv("NBA_MCP_LOG_LEVEL", "WARNING").upper()
@@ -116,6 +117,7 @@ NBA_HEADERS = {
 
 # Create server instance
 mcp = FastMCP("nba-stats-mcp")
+mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(check_oddspapi_account)
 
 
 # ==================== Runtime Configuration ====================
