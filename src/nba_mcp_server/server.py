@@ -3058,6 +3058,13 @@ async def get_stig_3pt_results(day: str, offset: int = 0, archived_run: int | No
     return await _shooting_control(day, "results", offset)
 
 
+@mcp.custom_route("/admin/stig/{day}/backup", methods=["GET", "POST"])
+async def stig_backup(request):
+    from .shooting_backups import endpoint
+
+    return await endpoint(request)
+
+
 @mcp.custom_route("/stig/{day}/shooting", methods=["GET"])
 async def shooting_progress(request):
     from starlette.responses import JSONResponse
@@ -3098,6 +3105,9 @@ async def async_main() -> None:
 async def serve(transport):
     from .shooting_jobs import worker
 
+    from .shooting_backups import sender
+
+    backups = asyncio.create_task(sender(), name="stig-backups")
     task = asyncio.create_task(worker(), name="stig-shooting")
     try:
         run = {
@@ -3108,7 +3118,8 @@ async def serve(transport):
         await run()
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        backups.cancel()
+        await asyncio.gather(task, backups, return_exceptions=True)
 
 
 def main() -> None:

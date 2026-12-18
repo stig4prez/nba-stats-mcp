@@ -345,6 +345,8 @@ Contributions welcome! Please submit a Pull Request.
 
 ## STIG full slate
 
+See the [STIG-3PT backup and recovery runbook](docs/stig-3pt/recovery.md) for Render Free.
+
 Call `get_stig_full_slate(day="2026-12-18")` on the MCP server or run
 `python -m nba_mcp_server.full_slate 2026-12-18` to write a standalone HTML dashboard.
 The HTTP server serves completed results at `/stig/YYYY-MM-DD`. The December 18,
