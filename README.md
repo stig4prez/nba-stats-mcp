@@ -367,3 +367,30 @@ The bundled NBA report applies only to December 18. Other dates use ESPN
 roster statuses. Current rosters cannot reconstruct historical availability.
 The legacy calibration field describes ESPN fallback rates only.
 See the [coverage and validation report](COVERAGE.md) and [player audit](audit.csv).
+
+## Historical NHL anytime goal scorers
+
+Set `ODDSPAPI_API_KEY` in the server environment. All four tools are read-only.
+[Fixture](https://oddspapi.io/docs/get-fixtures) and [market](https://oddspapi.io/docs/get-markets)
+lookups use quota. [Historical odds](https://oddspapi.io/docs/get-historical-odds)
+are quota-free and available from January 2026.
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `get_nhl_fixtures` | `{"start_date":"2026-04-01","days":3}` | Completed games by UTC start date, sport 15, tournament 234, status 2 |
+| `get_nhl_goal_scorer_markets` | `{}` | Hockey anytime scorer market and outcome IDs by period |
+| `get_nhl_historical_odds` | `{"fixture_id":"<fixtureId>","bookmakers":["fanduel"]}` | Full-game anytime scorer observations for one completed game |
+| `diagnose_nhl_historical_odds` | `{"start_date":"2026-04-01"}` | One game for Fanatics, FanDuel and DraftKings in the following seven UTC days, including the start date |
+
+The diagnostic defaults to April 1, 2026 and prefers the earliest game marked as having odds.
+Check `data.status` before interpreting coverage. On success, each book reports whether it was returned,
+its total market count, matching full-game market IDs, eligible price updates and final observation count.
+Each observation is the latest active decimal price strictly before `trueStartTime` (or scheduled
+`startTime` when missing), grouped by book, market, outcome and player. Both Yes and No can count
+for one player. Use `outcomeName` to select a side. If actual start is unknown, an early puck drop
+can affect the scheduled cutoff. Explicitly live entries are excluded.
+
+Supply one to three distinct bookmaker slugs. Each server process waits five seconds between
+uncached history calls and keeps up to 16 compressed responses in memory, scoped by credential.
+History expires after three days and discovery data after 15 minutes. Processes sharing a key
+must coordinate their requests to avoid provider rate limits.

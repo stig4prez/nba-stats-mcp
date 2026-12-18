@@ -1,0 +1,265 @@
+"""Read-only NHL research using https://oddspapi.io/docs/get-historical-odds."""
+
+import asyncio
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import time
+from collections import OrderedDict
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from http.client import HTTPException, HTTPSConnection
+from threading import Lock
+from urllib.parse import urlencode
+
+BOOKS = ("fanatics", "fanduel", "draftkings")
+LEAGUE = {"sportId": 15, "tournamentId": 234, "statusId": 2}
+_lock = Lock()
+_next_call = {}
+_cache = OrderedDict()
+
+
+class ResearchError(Exception):
+    """Only fixed public status codes may be returned to callers."""
+
+
+def _fetch(endpoint, params, key):
+    # No redirects or request URL logs. The query contains the credential.
+    with closing(HTTPSConnection("api.oddspapi.io", timeout=30)) as conn:
+        conn.set_debuglevel(0)
+        conn.request("GET", f"/v4/{endpoint}?" + urlencode(dict(params, apiKey=key)))
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ResearchError(
+                {401: "unauthorized", 403: "forbidden", 429: "rate_limited"}.get(
+                    response.status, "service_error"
+                )
+            )
+        return json.loads(response.read())
+
+
+def _get(endpoint, params, key):
+    # Serialize cache misses, including simultaneous requests for the same game.
+    identity = (hashlib.sha256(key.encode()).digest(), endpoint, urlencode(params))
+    historical = endpoint == "historical-odds"
+    with _lock:
+        now = time.monotonic()
+        if identity in _cache:
+            expires, compressed = _cache.pop(identity)
+            if expires > now:
+                _cache[identity] = (expires, compressed)
+                return json.loads(gzip.decompress(compressed))
+        delay = _next_call.get(endpoint, 0) - now
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            data = _fetch(endpoint, params, key)
+        finally:
+            _next_call[endpoint] = time.monotonic() + (5 if historical else 0.5)
+        if historical:
+            if data["fixtureId"] != params["fixtureId"] or not isinstance(data["bookmakers"], dict):
+                raise ResearchError("invalid_response")
+        elif endpoint == "fixture":
+            if data["fixtureId"] != params["fixtureId"]:
+                raise ResearchError("invalid_response")
+        elif not isinstance(data, list):
+            raise ResearchError("invalid_response")
+        raw = json.dumps(data, ensure_ascii=False)
+        if key in raw:
+            raise ResearchError("invalid_response")
+        ttl = 259200 if historical else 900
+        _cache[identity] = (time.monotonic() + ttl, gzip.compress(raw.encode(), compresslevel=1))
+        while len(_cache) > 16:
+            _cache.popitem(last=False)
+        return data
+
+
+def _utc(value):
+    stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError
+    return stamp.astimezone(timezone.utc)
+
+
+def _completed(game):
+    return all(game[k] == v for k, v in LEAGUE.items()) and _utc(
+        game.get("trueStartTime") or game["startTime"]
+    ) < datetime.now(timezone.utc)
+
+
+def _fixture(game):
+    return {
+        k: game.get(k)
+        for k in (
+            *LEAGUE,
+            "fixtureId",
+            "startTime",
+            "trueStartTime",
+            "participant1Name",
+            "participant2Name",
+            "hasOdds",
+        )
+    }
+
+
+def fixtures(key, start_date, days=1):
+    try:
+        start = date.fromisoformat(start_date)
+        if not 1 <= days <= 9:
+            raise ValueError
+        end = start + timedelta(days=days)
+    except (ValueError, OverflowError):
+        raise ResearchError("invalid_date_range") from None
+    games = _get(
+        "fixtures", {**LEAGUE, "from": f"{start}T00:00:00Z", "to": f"{end}T00:00:00Z"}, key
+    )
+    return {
+        "fixtures": sorted(
+            (
+                _fixture(g)
+                for g in games
+                if _completed(g) and start <= _utc(g["startTime"]).date() < end
+            ),
+            key=lambda g: g["startTime"],
+        )
+    }
+
+
+def markets(key):
+    rows = _get("markets", {"language": "en"}, key)
+    return {
+        "markets": [
+            {k: m[k] for k in ("marketId", "marketName", "marketType", "period", "outcomes")}
+            for m in rows
+            if m["sportId"] == 15 and m["marketType"] == "players-anytimegoalscorer"
+        ]
+    }
+
+
+def _last(entries, cutoff):
+    latest = None
+    count = 0
+    for row in entries:
+        if (
+            row.get("active") is not True
+            or row.get("live")
+            or row.get("isLive")
+            or row.get("inPlay")
+        ):
+            continue
+        price = row.get("price")
+        if type(price) not in (int, float) or not math.isfinite(price) or price <= 1:
+            continue
+        stamp = _utc(row["createdAt"])
+        if stamp >= cutoff:
+            continue
+        count += 1
+        if latest is None or stamp > latest[0]:
+            latest = (stamp, row)
+    return count, latest[1] if latest else None
+
+
+def _extract(game, catalog, books, history):
+    source = "trueStartTime" if game.get("trueStartTime") else "startTime"
+    cutoff = _utc(game[source])
+    observations = []
+    coverage = {}
+    for book in books:
+        returned = history["bookmakers"].get(book)
+        offered = returned["markets"] if returned is not None else {}
+        stats = coverage[book] = {
+            "returned": returned is not None,
+            "totalMarketsReturned": len(offered),
+            "marketIds": [],
+            "activePregameUpdates": 0,
+            "observationCount": 0,
+        }
+        for market in catalog:
+            mid = str(market["marketId"])
+            if mid not in offered:
+                continue
+            stats["marketIds"].append(mid)
+            names = {str(o["outcomeId"]): o["outcomeName"] for o in market["outcomes"]}
+            for oid, outcome in offered[mid]["outcomes"].items():
+                for pid, entries in outcome["players"].items():
+                    if not pid.isdecimal() or int(pid) == 0:
+                        continue
+                    count, row = _last(entries, cutoff)
+                    if row is None:
+                        continue
+                    stats["activePregameUpdates"] += count
+                    stats["observationCount"] += 1
+                    observations.append(
+                        {
+                            "bookmaker": book,
+                            "marketId": mid,
+                            "outcomeId": oid,
+                            "outcomeName": names.get(oid),
+                            "playerId": pid,
+                            "createdAt": row["createdAt"],
+                            "decimalPrice": row["price"],
+                        }
+                    )
+    return {
+        "fixture": _fixture(game),
+        "cutoffSource": source,
+        "cutoff": game[source],
+        "markets": catalog,
+        "coverage": coverage,
+        "observationCount": len(observations),
+        "observations": observations,
+    }
+
+
+def _research(key, game, books):
+    catalog = [m for m in markets(key)["markets"] if m["period"] == "fulltime"]
+    if not catalog:
+        raise ResearchError("full_game_market_not_found")
+    history = _get(
+        "historical-odds",
+        {"fixtureId": game["fixtureId"], "bookmakers": ",".join(sorted(books))},
+        key,
+    )
+    return _extract(game, catalog, books, history)
+
+
+def historical(key, fixture_id, bookmakers):
+    books = BOOKS if bookmakers is None else bookmakers
+    if (
+        not 1 <= len(books) <= 3
+        or len(set(books)) != len(books)
+        or any(not re.fullmatch(r"[a-z0-9_.+-]+", b) for b in books)
+    ):
+        raise ResearchError("invalid_bookmakers")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", fixture_id):
+        raise ResearchError("invalid_fixture_id")
+    game = _get("fixture", {"fixtureId": fixture_id}, key)
+    if not _completed(game):
+        raise ResearchError("not_completed_nhl_fixture")
+    return _research(key, game, books)
+
+
+def diagnostic(key, start_date):
+    games = fixtures(key, start_date, 7)["fixtures"]
+    if not games:
+        raise ResearchError("no_completed_nhl_fixture")
+    game = next((g for g in games if g["hasOdds"]), games[0])
+    return _research(key, game, BOOKS)
+
+
+async def run(operation, *args):
+    key = os.getenv("ODDSPAPI_API_KEY", "").strip()
+    if not key:
+        return {"status": "missing_key"}
+    try:
+        result = await asyncio.to_thread(operation, key, *args)
+        return {"status": "ok", **result}
+    except ResearchError as exc:
+        return {"status": str(exc)}
+    except (OSError, HTTPException):
+        return {"status": "connection_error"}
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+        return {"status": "invalid_response"}

@@ -39,7 +39,7 @@ from typing import Any, Optional
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import TextContent, ToolAnnotations
-from nba_mcp_server import oddspapi
+from nba_mcp_server import nhl, oddspapi
 
 # Configure logging
 log_level = os.getenv("NBA_MCP_LOG_LEVEL", "WARNING").upper()
@@ -817,6 +817,45 @@ def _parse_live_scoreboard_games(data: dict) -> list[dict[str, Any]]:
 
 
 # ==================== Tools ====================
+
+
+async def _nhl_result(name, operation, *args) -> list[TextContent]:
+    data = await nhl.run(operation, *args)
+    return _wrap_tool_result(
+        tool_name=name, arguments={}, text=f"NHL research status: {data['status']}", data=data,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_nhl_fixtures(start_date: str, days: int = 1) -> list[TextContent]:
+    """List completed NHL games for 1–9 UTC days starting YYYY-MM-DD."""
+    return await _nhl_result("get_nhl_fixtures", nhl.fixtures, start_date, days)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_nhl_goal_scorer_markets() -> list[TextContent]:
+    """Discover hockey anytime goal scorer markets, periods and outcome IDs."""
+    return await _nhl_result("get_nhl_goal_scorer_markets", nhl.markets)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_nhl_historical_odds(
+    fixture_id: str, bookmakers: Optional[list[str]] = None,
+) -> list[TextContent]:
+    """Last active pregame full-game anytime scorer prices for one completed NHL game.
+    Supply up to three bookmaker slugs. Defaults to fanatics, fanduel and draftkings.
+    """
+    return await _nhl_result("get_nhl_historical_odds", nhl.historical, fixture_id, bookmakers)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def diagnose_nhl_historical_odds(start_date: str = "2026-04-01") -> list[TextContent]:
+    """Check Fanatics, FanDuel and DraftKings coverage for one completed NHL game
+    in the seven UTC days starting YYYY-MM-DD. Prefer a fixture marked as having odds.
+    """
+    return await _nhl_result("diagnose_nhl_historical_odds", nhl.diagnostic, start_date)
+
+
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))

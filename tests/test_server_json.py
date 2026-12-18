@@ -35,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 34
+        assert len(tools) == 38
 
 
 class TestNameResolution:
@@ -244,10 +244,12 @@ class TestAllToolsImplemented:
 
             tools = await mcp.list_tools()
             tool_names = [t.name for t in tools]
-            assert len(tool_names) == 34
+            assert len(tool_names) == 38
             monkeypatch.delenv("ODDSPAPI_API_KEY", raising=False)
 
             sample_args = {
+                "get_nhl_fixtures": {"start_date": "2026-04-01"},
+                "get_nhl_historical_odds": {"fixture_id": "id123"},
                 "get_stig_full_slate": {"day": "invalid"},
                 "get_assist_connections": {"player_id": 2544, "team": "Lakers"},
                 "get_stig_slate_rankings": {"players": []},
