@@ -38,7 +38,8 @@ from typing import Any, Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
-from mcp.types import TextContent
+from mcp.types import TextContent, ToolAnnotations
+from nba_mcp_server import oddspapi
 
 # Configure logging
 log_level = os.getenv("NBA_MCP_LOG_LEVEL", "WARNING").upper()
@@ -816,6 +817,16 @@ def _parse_live_scoreboard_games(data: dict) -> list[dict[str, Any]]:
 
 
 # ==================== Tools ====================
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def check_oddspapi_account() -> list[TextContent]:
+    """Check OddsPapi authentication, remaining quota and current subscription permissions."""
+    data = await oddspapi.check_oddspapi_account()
+    return _wrap_tool_result(
+        tool_name="check_oddspapi_account", arguments={},
+        text=f"OddsPapi authentication status: {data['authentication_status']}", data=data,
+    )
 
 
 @mcp.tool(description="Resolve team name/city/nickname to team_id. Returns top matches.")

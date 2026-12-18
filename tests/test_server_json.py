@@ -35,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 33
+        assert len(tools) == 34
 
 
 class TestNameResolution:
@@ -235,7 +235,7 @@ class TestFetchNBAData:
 
 class TestAllToolsImplemented:
     @pytest.mark.asyncio
-    async def test_all_tools_return_valid_json(self):
+    async def test_all_tools_return_valid_json(self, monkeypatch):
         """Verify all registered tools return valid JSON envelopes."""
         import nba_mcp_server.server as srv
 
@@ -244,7 +244,8 @@ class TestAllToolsImplemented:
 
             tools = await mcp.list_tools()
             tool_names = [t.name for t in tools]
-            assert len(tool_names) == 33
+            assert len(tool_names) == 34
+            monkeypatch.delenv("ODDSPAPI_API_KEY", raising=False)
 
             sample_args = {
                 "get_stig_full_slate": {"day": "invalid"},
