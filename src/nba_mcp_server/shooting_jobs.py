@@ -228,7 +228,8 @@ async def project_one(item, season, cutoff, bulk):
     result["inputs"] = [
         label
         for label, enabled in (
-            ("distance totals", not shot["reason"]),
+            ("season distance", shot.get("tracking", {}).get("season", {}).get("weight")),
+            ("recent distance", shot.get("tracking", {}).get("recent", {}).get("weight")),
             ("style", shot["style"]),
             ("zones", shot["zones"]),
             ("pace", "pace_multiplier" in inputs),
@@ -377,7 +378,7 @@ def _dashboard_model(model):
     adjustments = model.get("adjustments", {})
     style = adjustments.get("style_efficiency") or {}
     display = {
-        key: model.get(key) for key in ("zones", "distance", "recent_distance", "style")
+        key: model.get(key) for key in ("zones", "distance", "recent_distance", "style", "tracking")
     }
     display["factors"] = {
         k: v for k, v in model.get("factors", {}).items() if k.endswith("_multiplier")
@@ -388,7 +389,8 @@ def _dashboard_model(model):
             "weight": style.get("weight"),
             **{
                 kind: {k: style[kind].get(k) for k in ("FG3A", "FG3M")}
-                for kind in ("catch", "pullup") if style.get(kind)
+                for kind in ("catch", "pullup")
+                if style.get(kind)
             },
         }
     for key, field in (("opponent_zone_efficiency", "deltas"), ("absence_proxy", "games")):
