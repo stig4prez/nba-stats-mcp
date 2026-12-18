@@ -2,7 +2,9 @@ from contextlib import closing
 from unittest.mock import AsyncMock
 
 import pytest
-from nba_mcp_server import shooting_jobs as jobs, server
+
+from nba_mcp_server import server
+from nba_mcp_server import shooting_jobs as jobs
 
 DAY = "2026-12-19"
 
@@ -123,8 +125,10 @@ async def test_refresh_archive(queue):
     assert old["players"] == result["players"]
 
 
-@pytest.mark.parametrize("attempts,matched", [(4, True), (5, False)])
-async def test_tracking_pipeline(queue, monkeypatch, attempts, matched):
+@pytest.mark.parametrize(
+    "attempts,matched,partial", [(4, True, False), (5, False, False), (4, False, True)]
+)
+async def test_tracking_pipeline(queue, monkeypatch, attempts, matched, partial):
     async def feed(url, params):
         style = params["GeneralRange"]
         row = [
@@ -134,6 +138,12 @@ async def test_tracking_pipeline(queue, monkeypatch, attempts, matched):
             2 if style else 1,
             1 if style else int("Tight" in params["CloseDefDistRange"]),
         ]
+        if partial and not style:
+            # Three bins still sum to 4/2. A fourth row for someone else cannot fill the gap.
+            if "Wide Open" in params["CloseDefDistRange"]:
+                row[:2] = [2, "Other"]
+            elif "Very Tight" in params["CloseDefDistRange"]:
+                row[3] = 2
         return {
             "resultSets": [
                 {"headers": ["PLAYER_ID", "PLAYER_NAME", "GP", "FG3A", "FG3M"], "rowSet": [row]}
@@ -222,3 +232,91 @@ async def test_invalid_id_and_null_zone(monkeypatch):
     )
     bulk = await tracking.inputs("2026-27", DAY)
     assert not bulk["zones"] and "Left Corner" in bulk["zone_gaps"]["1"]
+
+
+@pytest.mark.parametrize("attempts,matched", [(4, True), (5, False)])
+async def test_direct_recovery_is_local_and_cross_checked(queue, monkeypatch, attempts, matched):
+    import json
+    from types import SimpleNamespace
+
+    calls = []
+    sleep = AsyncMock()
+    monkeypatch.setattr(jobs.tracking.asyncio, "sleep", sleep)
+
+    async def feed(*, player="", split, last_n_games, **kwargs):
+        calls.append((player, split, last_n_games))
+        if not player and len(calls) <= 8:
+            if len(calls) % 2:
+                raise TimeoutError("private detail")
+            return [SimpleNamespace(text='{"data":{"groups":{}}}')]
+        style = split != "Closest Defender"
+        groups = {
+            str(i): [
+                dict(
+                    PLAYER_ID=1, PLAYER_NAME="Curry", GP=1, FG3A=2 if style else 1, FG3M=int(i < 2)
+                )
+            ]
+            for i in range(1 if style else 4)
+        }
+        return [SimpleNamespace(text=json.dumps({"data": {"groups": groups}}))]
+
+    monkeypatch.setattr(server, "get_three_point_tracking", feed)
+    log = dict(GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
+    bulk = dict(
+        logs={"1": [log]},
+        zones={"1": {"corner": [1, 1], "above": [attempts - 1, 1]}},
+        shooting_cache={},
+    )
+    item = (queue, queue["players"][1], 30)
+    row = await jobs.project_one(item, "2026-27", "2026-12-17", bulk)
+    assert (row["source"] == "STIG tracking") == matched
+    assert row["model"]["style"] and row["model"]["simulations"] == 20000
+    assert [p for p, _, _ in calls] == [""] * 8 + ["1"] * 4
+    assert sleep.await_count == 8
+    assert bulk["shooting_cache"] == {}
+    assert server._slate_inputs.get() is None
+    queue["opponent"] = "2"
+    zones = AsyncMock(side_effect=[None, {}, {"2": bulk["zones"]["1"]}])
+    monkeypatch.setattr(server, "_stig_opponent_zones", zones)
+    for expected in (False, True, True):
+        row = await jobs.project_one(item, "2026-27", "2026-12-17", bulk)
+        assert ("opponent_zone_efficiency" in row["model"]["adjustments"]) == expected
+    assert len(calls) == 16 and zones.await_count == 3
+
+
+async def test_roster_timeout_does_not_block_pace_or_tracking(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "_STIG_CACHE_PATH", str(tmp_path / "feeds.db"))
+    monkeypatch.setattr(server, "_stig_breaker_until", {})
+    pace = {"resultSets": [{"headers": ["TEAM_ID", "PACE"], "rowSet": [[1, 100], [2, 104]]}]}
+    empty = {"resultSets": [{"headers": ["FG3A"], "rowSet": []}]}
+    valid = {"resultSets": [{"headers": ["FG3A"], "rowSet": [[4]]}]}
+    upstream = AsyncMock(side_effect=[TimeoutError(), pace, empty, valid])
+    monkeypatch.setattr(server, "_fetch_nba_data_original", upstream)
+    assert await server.fetch_nba_data(server.NBA_STATS_API + "/commonteamroster") is None
+    team = dict(team="GS", opponent="NY", players=[])
+    logs = {
+        "1": [dict(TEAM_ABBREVIATION="GSW", TEAM_ID=1), dict(TEAM_ABBREVIATION="NYK", TEAM_ID=2)]
+    }
+    await jobs.tracking.context({"games": [[team]]}, "2026-27", DAY, {"logs": logs})
+    assert team["pace_multiplier"] == 1.02 and team["opponent_id"] == "2"
+    url = server.NBA_STATS_API + "/leaguedashplayerptshot"
+    assert await server.fetch_nba_data(url) is None
+    assert await server.fetch_nba_data(url) == valid
+    assert await server.fetch_nba_data(url) == valid
+    assert upstream.await_count == 4
+
+
+async def test_worker_waits_out_tracking_breaker_only_once(monkeypatch):
+    import time
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(jobs.tracking.asyncio, "sleep", sleep)
+    monkeypatch.setattr(
+        server, "_stig_breaker_until", {"leaguedashplayerptshot": time.monotonic() + 60}
+    )
+    bulk = {"shooting_cache": {}}
+    for label in ("season", "recent"):
+        fetch = AsyncMock(side_effect=[None, {"ok": True}])
+        assert await jobs.tracking.retry_input(label, fetch, bulk=bulk) == {"ok": True}
+    assert 55 < sleep.await_args_list[0].args[0] <= 60
+    assert sleep.await_args_list[1].args[0] == 0.5

@@ -327,6 +327,18 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
+def _usable_slate_response(url, data):
+    if not url.endswith(("/leaguedashplayerptshot", "/leaguedashteamstats",
+                         "/leaguedashteamshotlocations", "/leaguedashplayershotlocations",
+                         "/leaguegamelog")):
+        return True
+    if not isinstance(data, dict):
+        return False
+    sets = data.get("resultSets") or data.get("resultSet")
+    blocks = sets if isinstance(sets, list) else [sets]
+    return any(isinstance(b, dict) and b.get("headers") and b.get("rowSet") for b in blocks)
+
+
 async def _fetch_nba_data_original(url: str, params: Optional[dict] = None) -> Optional[dict]:
     ttl = _cache_ttl_for_url(url)
     key = _cache_key(url, params)
@@ -356,7 +368,7 @@ async def _fetch_nba_data_original(url: str, params: Optional[dict] = None) -> O
                 response = await asyncio.to_thread(client.get, url, params=params)
             response.raise_for_status()
             data = response.json()
-            if ttl > 0 and len(response.content) <= NBA_MCP_CACHE_MAX_RESPONSE_BYTES:
+            if _usable_slate_response(url, data) and ttl > 0 and len(response.content) <= NBA_MCP_CACHE_MAX_RESPONSE_BYTES:
                 async with _get_cache_lock():
                     _cache[key] = _CacheEntry(expires_at=time.monotonic() + ttl, value=data)
                     _prune_cache()
@@ -411,7 +423,7 @@ async def _fetch_nba_data_original(url: str, params: Optional[dict] = None) -> O
 # STIG upstream resilience: exact-query disk cache, bounded and opt-in stale fallback.
 _slate_inputs = contextvars.ContextVar("slate_inputs", default=None)
 _stig_sources = contextvars.ContextVar("stig_sources", default=None)
-_stig_breaker_until = 0.0
+_stig_breaker_until: dict[str, float] = {}
 _stig_gate = asyncio.Lock()
 _STIG_CACHE_PATH = os.getenv("STIG_CACHE_PATH", "/tmp/stig-nba-cache.sqlite3")
 _STIG_FRESH = max(0, _env_int("STIG_CACHE_FRESH_SECONDS", 900))
@@ -440,7 +452,7 @@ def _stig_disk(key, value=None):
 
 
 async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[dict]:
-    global _stig_breaker_until
+    endpoint = url.rsplit("/", 1)[-1]
     if not url.startswith(NBA_STATS_API + "/"):
         return await _fetch_nba_data_original(url, params)
     bulk = _slate_inputs.get()
@@ -455,21 +467,27 @@ async def fetch_nba_data(url: str, params: Optional[dict] = None) -> Optional[di
                             "age_seconds": None if ts is None else round(max(0,time.time()-ts))})
     async with _stig_gate:
         cached = await asyncio.to_thread(_stig_disk, key)
+        if cached and not _usable_slate_response(url, cached[1]):
+            cached = None
         if cached and time.time()-cached[0] <= _STIG_FRESH:
             record("disk_cache", cached[0])
             return cached[1]
-        if time.monotonic() >= _stig_breaker_until:
+        if time.monotonic() >= _stig_breaker_until.get(endpoint, 0):
             try:
                 data = await asyncio.wait_for(_fetch_nba_data_original(url, params), timeout=18)
             except asyncio.TimeoutError:
                 data = None
             if isinstance(data, dict) and data:
-                _stig_breaker_until = 0.0
+                if not _usable_slate_response(url, data):
+                    logger.warning("STIG empty response endpoint=%s", endpoint)
+                    record("empty")
+                    return None
+                _stig_breaker_until.pop(endpoint, None)
                 await asyncio.to_thread(_stig_disk, key, data)
                 record("nba_response_or_memory_cache")
                 return data
-            _stig_breaker_until = time.monotonic()+_STIG_COOLDOWN
-            logger.warning("STIG upstream circuit open for %ss", _STIG_COOLDOWN)
+            _stig_breaker_until[endpoint] = time.monotonic()+_STIG_COOLDOWN
+            logger.warning("STIG upstream circuit open endpoint=%s for %ss", endpoint, _STIG_COOLDOWN)
         if cached and os.getenv("STIG_ALLOW_STALE", "0") == "1":
             record("stale_disk_cache", cached[0])
             return cached[1]
@@ -2539,11 +2557,10 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
     async def impl():
         if not 1 <= len(players) <= 100 or not 1 <= last_n_games <= 30:
             raise ValueError("Provide 1–100 players and 1–30 recent games")
-        from .tracking import shooting_feeds
-        cache = (_slate_inputs.get() or {}).get("shooting_cache", {})
-        if "feeds" not in cache:
-            cache["feeds"] = await shooting_feeds(args["season"], date_to, last_n_games)
-        base, recent, catch, pull, issues = cache["feeds"]
+        from .tracking import shooting_feeds, player_feeds, retry_input
+        bulk = _slate_inputs.get()
+        cache = bulk.get("shooting_cache", {}) if bulk is not None else {}
+        feeds = await shooting_feeds(args["season"], date_to, last_n_games, cache=cache)
         opponents = []
         if any(p.get("opponent") and "defense_multiplier" not in p for p in players):
             result = await get_opponent_assist_profile(season=args["season"], date_to=date_to)
@@ -2553,9 +2570,11 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
             name = str(p.get("player", "")).strip()
             try:
                 key = name.casefold()
-                a, b = base.get(key, {}), recent.get(key, {})
+                a, b, catch, pull, issues = await player_feeds(
+                    feeds, key, args["season"], date_to, last_n_games
+                )
                 def totals(groups):
-                    if not groups:
+                    if len(groups) != 4:
                         raise ValueError("Incomplete player distance splits")
                     attempts = sum(float(r["FG3A"]) for r in groups.values())
                     makes = sum(float(r["FG3M"]) for r in groups.values())
@@ -2661,10 +2680,12 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                         adjustments["shot_zone_unavailable"] = str(exc)
                 if p.get("opponent") and "shot_zones" in adjustments:
                     try:
-                        if "opp_zones" not in cache:
-                            cache["opp_zones"] = {}
-                            cache["opp_zones"] = await _stig_opponent_zones(args["season"], date_to)
-                        league_z = cache["opp_zones"]
+                        zone_key = ("opp_zones", args["season"], date_to)
+                        if zone_key not in cache:
+                            cache[zone_key] = await retry_input(
+                                "opponent_zones", lambda: _stig_opponent_zones(args["season"], date_to), bulk=bulk
+                            )
+                        league_z = cache[zone_key]
                         opp_z = league_z[str(_resolve_team(str(p["opponent"]))[0])]
                         factors = {}
                         for zone, field in (("corner","corner_pct"),("above","above_pct")):
@@ -2802,6 +2823,8 @@ async def _stig_opponent_zones(season, date_to):
     params = dict.fromkeys("Conference DateFrom Division GameScope GameSegment Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange StarterBench VsConference VsDivision".split(), "")
     params.update({"DateTo": _assist_cutoff(date_to), "DistanceRange":"By Zone", "MeasureType":"Opponent", "PerMode":"Totals", "LeagueID":"00", "Season":season, "SeasonType":"Regular Season", "LastNGames":0, "Month":0, "OpponentTeamID":0, "PORound":0, "PaceAdjust":"N", "Period":0, "PlusMinus":"N", "Rank":"N", "TeamID":0})
     raw = await fetch_nba_data(f"{NBA_STATS_API}/leaguedashteamshotlocations", params)
+    if not raw:
+        raise ValueError("Opponent zone dataset unavailable")
     sets = raw.get("resultSets", raw.get("resultSet", []))
     if isinstance(sets, dict):
         sets = [sets]

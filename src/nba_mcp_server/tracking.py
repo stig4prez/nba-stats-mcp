@@ -1,5 +1,6 @@
 """Verified identity joins and bounded NBA inputs for the original STIG tools."""
 
+import asyncio
 import json
 import re
 import time
@@ -298,52 +299,131 @@ async def identify(output, season, bulk):
                     p.update(nba_id=str(bio["PERSON_ID"]), verified_by="NBA bio (team unconfirmed)")
 
 
-async def shooting_feeds(season, cutoff, recent):
-    """Fetch each window once. Missing player bins stay absent even on a totals match."""
-    issues = {}
-
-    async def load(split, label, n=0):
-        index = {}
+async def retry_input(label, fetch, *, bulk=None):
+    """One retry. Keep upstream payloads, names and query strings out of diagnostics."""
+    for attempt in (1, 2):
         try:
-            result = await s.get_three_point_tracking(
-                season=season, date_to=cutoff, last_n_games=n, split=split
-            )
-            response = json.loads(result[0].text)
-            data = response.get("data") or {}
-            groups = data.get("groups", {})
-            distance = split == "Closest Defender"
-            if data.get("missing") or len(groups) != (4 if distance else 1):
-                issues[label] = str(
-                    data.get("missing") or response.get("error") or "missing groups"
-                )
-            for group, rows in groups.items():
-                for row in rows:
-                    pid = str(row["PLAYER_ID"])
-                    if not pid.isdecimal() or int(pid) <= 0:
-                        raise ValueError("invalid tracking identity")
-                    a, m, g = (float(row[k]) for k in ("FG3A", "FG3M", "GP"))
-                    if not (0 <= m <= a and g > 0 and all(v.is_integer() for v in (a, m, g))):
-                        raise ValueError("invalid tracking counts")
-                    if distance:
-                        bins = index.setdefault(pid, {})
-                        if group in bins:
-                            raise ValueError(f"duplicate {pid} in {group}")
-                        bins[group] = row
-                        index.setdefault(row["PLAYER_NAME"].strip().casefold(), bins)
-                    else:
-                        if pid in index:
-                            raise ValueError(f"duplicate {pid}")
-                        index[pid] = row
+            value = await fetch()
+            if not value:
+                raise ValueError("empty input")
+            return value
         except Exception as exc:
-            issues[label] = f"{type(exc).__name__}: {exc}"
-            return {}
-        return index
+            s.logger.warning(
+                "STIG input=%s attempt=%d failure=%s", label, attempt, type(exc).__name__
+            )
+            if attempt == 2:
+                raise ValueError(f"{label} unavailable") from None
+            # A worker can wait out one circuit per endpoint per slate. Never
+            # hold the request gate or make every player wait a full cooldown.
+            delay = 0.5
+            endpoint = {
+                "pace": "leaguedashteamstats",
+                "opponent_zones": "leaguedashteamshotlocations",
+            }.get(label, "leaguedashplayerptshot")
+            remaining = s._stig_breaker_until.get(endpoint, 0) - time.monotonic()
+            if remaining > 0 and bulk is not None and "shooting_cache" in bulk:
+                waited = bulk.setdefault("waited_endpoints", set())
+                if endpoint not in waited:
+                    waited.add(endpoint)
+                    delay = max(delay, min(remaining, 120))
+            await asyncio.sleep(delay)
 
+
+_SPLITS = {
+    "season": "Closest Defender",
+    "recent": "Closest Defender",
+    "catch": "Catch and Shoot",
+    "pull": "Pullups",
+}
+_direct_gate = asyncio.Lock()
+
+
+async def _feed(label, season, cutoff, recent, player=""):
+    kwargs = dict(
+        season=season,
+        date_to=cutoff,
+        last_n_games=recent if label == "recent" else 0,
+        split=_SPLITS[label],
+    )
+    if player:
+        # The NBA query is league-wide even for a player. Filter before indexing
+        # so an unrelated invalid row cannot invalidate a direct recovery.
+        async with _direct_gate:
+            await asyncio.sleep(0.5)
+            result = await s.get_three_point_tracking(player=player, **kwargs)
+    else:
+        result = await s.get_three_point_tracking(**kwargs)
+    response = json.loads(result[0].text)
+    data = response.get("data") or {}
+    groups = data.get("groups") or {}
+    distance = label in ("season", "recent")
+    if response.get("error") or data.get("missing") or len(groups) != (4 if distance else 1):
+        raise ValueError("incomplete groups")
+    index = {}
+    for group, rows in groups.items():
+        if not rows:
+            raise ValueError("empty group")
+        for row in rows:
+            pid = str(row["PLAYER_ID"])
+            if not pid.isdecimal() or int(pid) <= 0 or (player and pid != player):
+                raise ValueError("invalid tracking identity")
+            a, m, g = (float(row[k]) for k in ("FG3A", "FG3M", "GP"))
+            if not (0 <= m <= a and g > 0 and all(v.is_integer() for v in (a, m, g))):
+                raise ValueError("invalid tracking counts")
+            if distance:
+                bins = index.setdefault(pid, {})
+                if group in bins:
+                    raise ValueError("duplicate distance row")
+                bins[group] = row
+                index.setdefault(row["PLAYER_NAME"].strip().casefold(), bins)
+            else:
+                if pid in index:
+                    raise ValueError("duplicate style row")
+                index[pid] = row
+    return index
+
+
+async def shooting_feeds(season, cutoff, recent, *, cache=None):
+    cache = {} if cache is None else cache
+    bulk = s._slate_inputs.get()
+    feeds = {}
+    for label in _SPLITS:
+        key = (season, cutoff, recent, (bulk or {}).get("window_start"), label)
+        if key not in cache:
+            try:
+                cache[key] = await retry_input(
+                    label, lambda label=label: _feed(label, season, cutoff, recent), bulk=bulk
+                )
+            except ValueError:
+                continue
+        feeds[label] = cache[key]
+    return feeds
+
+
+async def player_feeds(feeds, key, season, cutoff, recent):
+    local = feeds.copy()
+    issues = {}
+    for label in _SPLITS:
+        if label in feeds:
+            # A populated league response may omit this player entirely.
+            # Partial distance bins stay diagnostic and cannot pass totals().
+            if not key.isdecimal() or key in feeds[label]:
+                continue
+        if key.isdecimal():
+            try:
+                local[label] = await _feed(label, season, cutoff, recent, player=key)
+                s.logger.info("STIG direct recovery input=%s success", label)
+                continue
+            except Exception as exc:
+                s.logger.warning(
+                    "STIG direct recovery input=%s failure=%s", label, type(exc).__name__
+                )
+        issues[label] = "tracking unavailable"
     return (
-        await load("Closest Defender", "season"),
-        await load("Closest Defender", "recent", recent),
-        await load("Catch and Shoot", "catch"),
-        await load("Pullups", "pull"),
+        local.get("season", {}).get(key, {}),
+        local.get("recent", {}).get(key, {}),
+        local.get("catch", {}),
+        local.get("pull", {}),
         issues,
     )
 
@@ -380,14 +460,18 @@ async def context(snapshot, season, cutoff, bulk):
         SeasonType="Regular Season",
         TeamID=0,
     )
-    try:
+
+    async def load_pace():
         raw = await s.fetch_nba_data(s.NBA_STATS_API + "/leaguedashteamstats", params)
-        pace = {
+        return {
             str(r["TEAM_ID"]): float(r["PACE"])
             for r in s._assist_rows(raw, "PACE")
             if 0 < float(r["PACE"]) < 200
         }
-    except (TypeError, KeyError, ValueError) as exc:
+
+    try:
+        pace = await retry_input("pace", load_pace, bulk=bulk)
+    except ValueError as exc:
         for t in teams:
             t["pace_error"] = f"NBA pace: {exc}"
         return
