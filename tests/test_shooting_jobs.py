@@ -320,3 +320,23 @@ async def test_worker_waits_out_tracking_breaker_only_once(monkeypatch):
         assert await jobs.tracking.retry_input(label, fetch, bulk=bulk) == {"ok": True}
     assert 55 < sleep.await_args_list[0].args[0] <= 60
     assert sleep.await_args_list[1].args[0] == 0.5
+
+
+def test_dashboard_details_are_opt_in(queue):
+    import json
+
+    model = {
+        "distance": {"Open": [9, 3]},
+        "adjustments": {"feed_errors": {"private": "omitted"}},
+        "factors": {"pace_multiplier": 1.01, "player": "123"},
+    }
+    jobs.control(DAY, "start")
+    with closing(jobs.connect()) as db, db:
+        db.execute("UPDATE shooting_jobs SET done=1,total=1,state='completed'")
+        db.execute("INSERT INTO shooting_rows VALUES(?,?,?)", (DAY, 0, json.dumps({"model": model})))
+    assert "model" not in jobs.progress(DAY)["players"][0]
+    shown = jobs.progress(DAY, details=True)["players"][0]["model"]
+    assert shown["distance"] == model["distance"]
+    assert shown["factors"] == {"pace_multiplier": 1.01}
+    assert "feed_errors" not in shown["adjustments"]
+    assert jobs.control(DAY, "results")["players"][0]["model"] == model
