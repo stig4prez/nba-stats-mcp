@@ -78,17 +78,25 @@ async def inputs(season, cutoff):
         for row in block["rowSet"]:
             group = {"corner": [0, 0], "above": [0, 0]}
             for label in ["Left Corner 3", "Right Corner 3", "Above the Break 3", "Backcourt"]:
-                i = cat["columnsToSkip"] + cat["columnSpan"] * cat["columnNames"].index(label)
-                if cols["columnNames"][i : i + 2] != ["FGM", "FGA"]:
-                    raise ValueError("Unexpected NBA zone schema")
-                pair = group["corner" if "Corner" in label else "above"]
-                made, attempted = row[i : i + 2]
-                if made is None or attempted is None or not 0 <= made <= attempted:
-                    zone_gaps[str(row[0])] = f"Missing or invalid zone: {label}"
-                    break
-                pair[0] += attempted
-                pair[1] += made
-            else:
+                zone = "corner" if "Corner" in label else "above"
+                if zone not in group:
+                    continue
+                try:
+                    i = cat["columnsToSkip"] + cat["columnSpan"] * cat["columnNames"].index(label)
+                    if cols["columnNames"][i : i + 2] != ["FGM", "FGA"]:
+                        raise ValueError("Unexpected NBA zone schema")
+                    made, attempted = row[i : i + 2]
+                    if not 0 <= made <= attempted or not all(
+                        float(v).is_integer() for v in (made, attempted)
+                    ):
+                        raise ValueError("Invalid zone")
+                except (ValueError, TypeError, IndexError):
+                    zone_gaps.setdefault(str(row[0]), f"Missing or invalid zone: {label}")
+                    del group[zone]
+                    continue
+                group[zone][0] += attempted
+                group[zone][1] += made
+            if group:
                 zones[str(row[0])] = group
     except (TypeError, ValueError, IndexError, KeyError) as exc:
         zones = {}
@@ -132,11 +140,14 @@ async def predict(rows, season, cutoff, bulk, *, shooting=False):
 
                 target[stat] = dict(
                     mean=r["makes"],
+                    tracking=r.get("tracking", {}),
                     adjustments=r["adjustments"],
                     simulations=r["simulations"],
-                    source="STIG tracking"
-                    if r["volume_source"] == "tracking_cross_checked"
-                    else "STIG box-volume fallback",
+                    source={
+                        "Full Tracking": "STIG tracking",
+                        "Adjusted Tracking": "STIG adjusted tracking",
+                        "Partial Tracking": "STIG partial tracking",
+                    }.get(r.get("tracking", {}).get("classification"), "STIG box-volume fallback"),
                     reason=r["fallback_reason"],
                     attempts=r["attempts"],
                     season=r["season_minutes_match"]["attempts"],
@@ -357,29 +368,39 @@ async def _feed(label, season, cutoff, recent, player=""):
     data = response.get("data") or {}
     groups = data.get("groups") or {}
     distance = label in ("season", "recent")
-    if response.get("error") or data.get("missing") or len(groups) != (4 if distance else 1):
+    if response.get("error") or not groups or len(groups) > (4 if distance else 1):
         raise ValueError("incomplete groups")
     index = {}
+    seen = set()
     for group, rows in groups.items():
-        if not rows:
-            raise ValueError("empty group")
-        for row in rows:
-            pid = str(row["PLAYER_ID"])
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            pid = str(row.get("PLAYER_ID", ""))
             if not pid.isdecimal() or int(pid) <= 0 or (player and pid != player):
-                raise ValueError("invalid tracking identity")
-            a, m, g = (float(row[k]) for k in ("FG3A", "FG3M", "GP"))
-            if not (0 <= m <= a and g > 0 and all(v.is_integer() for v in (a, m, g))):
-                raise ValueError("invalid tracking counts")
+                continue
+            identity = pid, group
+            if identity in seen:
+                if distance:
+                    index.get(pid, {}).pop(group, None)
+                else:
+                    index.pop(pid, None)
+                continue
+            seen.add(identity)
+            try:
+                a, m, g = (float(row[k]) for k in ("FG3A", "FG3M", "GP"))
+                if not (0 <= m <= a and g > 0 and all(v.is_integer() for v in (a, m, g))):
+                    continue
+            except (TypeError, KeyError, ValueError):
+                continue
             if distance:
                 bins = index.setdefault(pid, {})
-                if group in bins:
-                    raise ValueError("duplicate distance row")
                 bins[group] = row
-                index.setdefault(row["PLAYER_NAME"].strip().casefold(), bins)
+                index.setdefault(str(row.get("PLAYER_NAME", "")).strip().casefold(), bins)
             else:
-                if pid in index:
-                    raise ValueError("duplicate style row")
                 index[pid] = row
+    if not index:
+        raise ValueError("no valid tracking rows")
     return index
 
 
@@ -406,9 +427,11 @@ async def player_feeds(feeds, key, season, cutoff, recent):
     for label in _SPLITS:
         if label in feeds:
             # A populated league response may omit this player entirely.
-            # Partial distance bins stay diagnostic and cannot pass totals().
-            if not key.isdecimal() or key in feeds[label]:
-                continue
+            # Observed bins are validated downstream against matching box logs.
+            if key not in feeds[label]:
+                issues[label] = "player absent from league feed"
+            # A direct query uses exactly this cached league response.
+            continue
         if key.isdecimal():
             try:
                 local[label] = await _feed(label, season, cutoff, recent, player=key)

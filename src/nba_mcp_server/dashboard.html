@@ -191,6 +191,7 @@
     .Fallback {
       color: #ffc47e;
     }
+    .Adjusted { color: #d4baff; }
     .Partial {
       color: #9abfff;
     }
@@ -321,6 +322,11 @@
       />
       <select id="player" aria-label="Player"></select
       ><select id="team" aria-label="Team"></select>
+      <select id="coverage" aria-label="Tracking classification">
+        <option value="">All tracking classes</option>
+        <option>Full Tracking</option><option>Adjusted Tracking</option>
+        <option>Partial Tracking</option><option>Fallback</option>
+      </select>
       <select id="role" aria-label="Projected role">
         <option value="">All roles</option>
         <option>Starter</option>
@@ -354,14 +360,15 @@
       starters are the top five by saved minutes per team.</small
     >
     <small
-      >Tracking uses matched distance and style. Partial uses matched distance
-      without verified style. Fallback uses box volume.</small
+      >Box scores set volume. Full requires two matched distance windows.
+      Adjusted allows small discrepancies. Partial uses some distance or style
+      data. Fallback includes unavailable projections. Expand for details.</small
     >
     <small id="notice" hidden
       >MKB comparisons require supplied prices. Dashes indicate missing
       prices.</small
     >
-    <div id="shooting"></div>
+    <p id="coverageSummary" aria-live="polite"></p><div id="shooting"></div>
     <details class="panel" id="legacy">
       <summary>Rotation scenarios · Legacy rebounds &amp; assists</summary>
       <p>
@@ -458,7 +465,15 @@
         (a, b) => (metric(b, key) ?? -1) - (metric(a, key) ?? -1),
       );
     }
+    function trackingClass(p) {
+      return p.model?.tracking?.classification ||
+        (p.source === "STIG tracking" ? "Full Tracking" : "Fallback");
+    }
     function loadRows(rows) {
+      $("coverageSummary").textContent = "Slate · " + rows.length + " players · " +
+        [...$("coverage").options].slice(1).map(({value}) =>
+          value + " " + rows.filter(p => trackingClass(p) === value).length
+        ).join(" · ") + " · " + rows.filter(p => !p.probabilities).length + " unavailable";
       saved = rows;
       for (const t of teams) {
         const roster = ranked(
@@ -472,24 +487,6 @@
       const choice = $("player").value;
       players();
       $("player").value = choice;
-      $("top").replaceChildren();
-      for (const line of lines.slice(1, 5)) {
-        const group = add($("top"), "div", "");
-        add(group, "b", line + " threes");
-        ranked(
-          rows.filter((p) => metric(p, line) != null),
-          line,
-        )
-          .slice(0, 10)
-          .forEach((p, i) => {
-            const item = add(
-              group,
-              "small",
-              i + 1 + ". " + p.player + " · " + p.team + " ",
-            );
-            add(item, "b", display(p, line));
-          });
-      }
       renderSaved();
     }
     async function refreshShooting() {
@@ -536,6 +533,18 @@
         Object.entries(obj || {}).map(
           ([label, pair]) => label + " · " + pair.join(" / "),
         );
+      const q = m.tracking;
+      group(trackingClass(p), q?.classification ? [
+        q.reason,
+        ...["season", "recent"].map(k => {
+          const r = q[k];
+          return k + " · " + r.games + " games · box A/M " + r.box_attempts + "/" + r.box_makes +
+            " · " + r.bins + "/4 bins · " + r.status +
+            (r.delta_attempts == null ? "" : " · Δ A/M " + r.delta_attempts + "/" + r.delta_makes) +
+            " · weight " + percent(r.weight) + (r.reason ? " · " + r.reason : "");
+        }),
+        ...q.style_gaps.map(k => "Missing or rejected · " + k),
+      ] : [p.missing || p.reason || "Saved projection with matched distance totals"]);
       group("Defender distance · 3PA / 3PM", [
         ...splits(m.distance),
         ...splits(m.recent_distance).map((s) => "Recent · " + s),
@@ -590,16 +599,10 @@
         id = add(head, "div", "");
       id.className = "identity";
       const name = add(id, "div", p.player);
-      const type =
-        p.source === "STIG tracking"
-          ? p.model?.style
-            ? "Tracking"
-            : "Partial"
-          : p.probabilities
-            ? "Fallback"
-            : "Unavailable";
+      const type = trackingClass(p);
       const info = add(name, "small", p.team + " · " + p.role + " · ");
-      add(info, "span", type).className = "tag " + type;
+      add(info, "span", type).className = "tag " + type.split(" ")[0];
+      if (!p.probabilities) add(name, "small", "Projection unavailable");
       if (p.conditional_on_playing)
         add(name, "small", p.status + " · if active");
       const stats = add(head, "div", "");
@@ -635,6 +638,7 @@
         saved.filter(
           (p) =>
             allowed.has(p.team) &&
+            (!$("coverage").value || trackingClass(p) === $("coverage").value) &&
             (!$("player").value || $("player").value === String(p.id)) &&
             (!$("role").value || p.role === $("role").value) &&
             p.player
@@ -643,6 +647,24 @@
         ),
         key,
       );
+      $("top").replaceChildren();
+      for (const line of lines.slice(1, 5)) {
+        const group = add($("top"), "div", "");
+        add(group, "b", line + " threes");
+        ranked(
+          rows.filter((p) => metric(p, line) != null),
+          line,
+        )
+          .slice(0, 10)
+          .forEach((p, i) => {
+            const item = add(
+              group,
+              "small",
+              i + 1 + ". " + p.player + " · " + p.team + " ",
+            );
+            add(item, "b", display(p, line));
+          });
+      }
       $("scope").textContent =
         ($("team").value ||
           ($("game").value === ""
@@ -659,6 +681,7 @@
           add(tile, "b", display(p, key));
           add(tile, "em", "0" + (i + 1) + " / " + p.team);
           add(tile, "strong", p.player);
+          add(tile, "small", trackingClass(p));
           add(
             tile,
             "small",
@@ -1073,11 +1096,11 @@
       if ($("legacy").open) drawLegacy();
     };
     $("clear").onclick = () => {
-      for (const id of ["game", "search", "role"]) $(id).value = "";
+      for (const id of ["game", "search", "role", "coverage"]) $(id).value = "";
       games();
       draw();
     };
-    for (const id of ["metric", "role", "mkb"]) $(id).oninput = renderSaved;
+    for (const id of ["metric", "role", "coverage", "mkb"]) $(id).oninput = renderSaved;
     games();
     draw();
     if (location.protocol.startsWith("http")) refreshShooting();
