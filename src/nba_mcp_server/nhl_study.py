@@ -67,7 +67,7 @@ def grade(rows, records, settlements):
             matches[row["nhlPlayerId"]].add(row["playerId"])
     for r in rows:
         pid = r["playerId"]
-        player = records.get(nhl_results.normalize(r["playerName"] or ""))
+        player = records.get(nhl_results.player_key(r["playerName"] or ""))
         if (r["outcomeName"] or "").casefold() != "yes":
             excluded["nonYes"] += 1
         elif (
@@ -81,8 +81,9 @@ def grade(rows, records, settlements):
         elif type(player["goals"]) is not int or player["goals"] < 0:
             excluded["missingGoals"] += 1
         else:
-            outcome = settlements.get(r["marketId"], {}).get("outcomes", {}).get(r["outcomeId"], {})
-            result = outcome.get("players", {}).get(pid, {}).get("result")
+            result = settlements
+            for field in (r["marketId"], "outcomes", r["outcomeId"], "players", pid, "result"):
+                result = result.get(field) if isinstance(result, dict) else None
             scored = int(player["goals"] > 0)
             if result not in ("WIN", "LOSE"):
                 excluded["voidOrUnconfirmed"] += 1
@@ -138,15 +139,29 @@ def _game(key, game, detail):
         prices=data["observationCount"],
         lookupErrors=data["lookupErrors"],
         identityLookup=data.get("identityLookup", {}),
+        matchingStages=data.get("matchingStages", {}),
     )
+    matched = any(r["nhlPlayerId"] for r in data["observations"])
+    settlement = {"status": "no_matches", "included": 0}
+    detail["matchingStages"]["settlement"] = settlement
     for error in data["lookupErrors"]:
-        if error in ("rate_limited", "unauthorized", "forbidden", "quota_exhausted"):
+        # A permission error on the optional odds endpoint is not a denial
+        # from settlements. Global authentication and quota failures still stop requests.
+        if error in ("rate_limited", "unauthorized", "quota_exhausted") or (
+            error == "forbidden" and not matched
+        ):
+            settlement["status"] = "blocked"
             raise nhl.ResearchError(error)
     settlements = {}
-    if any(r["nhlPlayerId"] for r in data["observations"]):
+    if matched:
+        settlement["status"] = "lookup_failed"
         settlements = nhl._get("settlements", {"fixtureId": fid}, key)["markets"]
+        if not isinstance(settlements, dict):
+            raise nhl.ResearchError("invalid_response")
+        settlement["status"] = "checked"
     graded, rejected = grade(data["observations"], records, settlements)
-    info = dict(detail, included=sum(map(len, graded.values())))
+    settlement.update(included=sum(map(len, graded.values())), excluded=dict(rejected))
+    info = dict(detail, included=settlement["included"])
     result = info, graded, rejected
     if not data["lookupErrors"] and (info["included"] or not info["prices"]):
         with _grade_lock:

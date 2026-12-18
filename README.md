@@ -443,6 +443,16 @@ games have no current odds and player props are currently unsettled. A missing
 do not specify a separate historical player directory. Participant IDs are never
 substituted for player IDs. Resolved names alone do not qualify a price for grading.
 
+`games[].matchingStages` counts observations (prices), while `identityLookup`
+counts distinct player IDs. The identity stage separates resolved and missing names.
+The name stage checks resolved names against unique NHL roster entries, converting
+explicit `Surname, Given` names to given-name-first order. The team stage checks the
+matched skater’s game-day team against the fixture and directory membership.
+Missing names and team conflicts exclude only affected observations. A missing
+bookmaker feed for unresolved IDs does not block grading of verified matches.
+The settlement stage reports lookup status, included prices and exclusions by reason.
+A verified match still needs a confirmed outcome before it contributes to metrics.
+
 The server matches the scheduled UTC time and
 both teams against NHL scores, then joins [gamecenter roster names](https://api-web.nhle.com/v1/gamecenter/2026020496/play-by-play)
 and [box scores](https://api-web.nhle.com/v1/gamecenter/2026020496/boxscore)

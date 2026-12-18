@@ -35,6 +35,15 @@ def normalize(name):
     return "".join(c for c in text if c.isalnum())
 
 
+def player_key(name):
+    """Convert an explicit surname-first listing to the NHL roster order."""
+    if name.count(",") == 1:
+        family, given = (part.strip() for part in name.split(","))
+        if family and given:
+            name = f"{given} {family}"
+    return normalize(name)
+
+
 def _unique(pairs):
     names = defaultdict(dict)
     for pid, name in pairs:
@@ -45,7 +54,7 @@ def _unique(pairs):
             and isinstance(name, str)
             and normalize(name)
         ):
-            names[str(pid)][normalize(name)] = name.strip()
+            names[str(pid)][player_key(name)] = name.strip()
     return {pid: next(iter(values.values())) for pid, values in names.items() if len(values) == 1}
 
 
