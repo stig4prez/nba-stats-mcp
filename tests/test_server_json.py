@@ -35,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 39
+        assert len(tools) == 43
 
 
 class TestNameResolution:
@@ -235,7 +235,7 @@ class TestFetchNBAData:
 
 class TestAllToolsImplemented:
     @pytest.mark.asyncio
-    async def test_all_tools_return_valid_json(self, monkeypatch):
+    async def test_all_tools_return_valid_json(self, monkeypatch, tmp_path):
         """Verify all registered tools return valid JSON envelopes."""
         import nba_mcp_server.server as srv
 
@@ -244,7 +244,7 @@ class TestAllToolsImplemented:
 
             tools = await mcp.list_tools()
             tool_names = [t.name for t in tools]
-            assert len(tool_names) == 39
+            assert len(tool_names) == 43
             monkeypatch.delenv("ODDSPAPI_API_KEY", raising=False)
 
             sample_args = {
@@ -280,9 +280,14 @@ class TestAllToolsImplemented:
                 "team_overview": {"team": "1610612747", "season": "2024-25"},
             }
 
+            monkeypatch.setenv("STIG_DB", str(tmp_path / "jobs.db"))
             for name in tool_names:
                 args = sample_args.get(name, {})
                 fn = getattr(srv, name)
+                if name in {"start_stig_3pt_slate", "check_stig_3pt_slate", "resume_stig_3pt_slate", "get_stig_3pt_results"}:
+                    result = await fn(day="2026-12-18")
+                    assert result["day"] == "2026-12-18" and "state" in result
+                    continue
                 payload = _as_json(await fn(**args))
                 assert payload["tool_name"] == name, f"Tool {name} returned wrong tool_name"
                 assert payload["schema_version"] == "3.0", f"Tool {name} has wrong schema_version"

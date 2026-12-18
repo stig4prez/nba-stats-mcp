@@ -38,12 +38,12 @@ async function refreshShooting(){
   add(panel,'small','Pregame rotation · uncalibrated simulations · independent of minute edits');
   const table=add(panel,'table',''),head=add(table,'tr','');
   const keys=Array.from({length:7},(_,i)=>(i+1)+'+');
-  for(const label of ['Player','Team','MIN','3PA','3PM',...keys,'Source','Missing'])add(head,'th',label);
+  for(const label of ['Player','Team','Status','MIN','3PA','3PM',...keys,'Volume source','Verified inputs','Gaps / reason'])add(head,'th',label);
   for(const p of job.players){
    const row=add(table,'tr','');
-   for(const v of [p.player,p.team,p.minutes,p.attempts?.toFixed(2),p.makes?.toFixed(2),
+   for(const v of [p.player,p.team,p.status,p.minutes,p.attempts?.toFixed(2),p.makes?.toFixed(2),
       ...keys.map(k=>p.probabilities?(100*p.probabilities[k]).toFixed(1)+'%':'—'),
-      p.source,p.missing||p.gaps.join(', ')])add(row,'td',v??'—');
+      p.source,p.inputs?.join(', '),p.missing||[...p.gaps,p.reason].filter(Boolean).join(' · ')])add(row,'td',v??'—');
   }
   if(job.state==='completed')return;
  }catch{panel.hidden=false;panel.textContent='STIG-3PT progress unavailable. Retrying…'}
@@ -65,12 +65,12 @@ function games(){options('team',gameTeams().map(t=>[t.team,t.team]).sort(),'All 
 function status(t,p){return t.questionable.includes(p.id)?!out.has(p.id):!['out','suspended','out for season'].includes(p.status.toLowerCase())}
 function rotation(t){
  const scenario=t.scenarios.find(x=>t.questionable.every(id=>out.has(id)===x.out.includes(id)));
- const mins=new Map(scenario.rows.map(r=>[r.id,r.MIN]));
+ const mins=new Map(scenario?scenario.rows.map(r=>[r.id,r.MIN]):t.players.map(p=>[p.id,0]));
  let free=t.players.filter(p=>status(t,p)&&!edits.has(p.id)&&p.weight>0);
  let remaining=240;
  for(const p of t.players)if(edits.has(p.id)){mins.set(p.id,edits.get(p.id));remaining-=edits.get(p.id)}
  if(remaining<0||remaining>48*free.length)return null;
- if(!t.players.some(p=>edits.has(p.id)))return mins;
+ if(scenario&&!t.players.some(p=>edits.has(p.id)))return mins;
  while(free.length){
   const scale=remaining/free.reduce((s,p)=>s+p.weight,0);
   const cap=free.filter(p=>p.weight*scale>=48);

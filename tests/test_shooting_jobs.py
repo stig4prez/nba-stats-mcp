@@ -107,3 +107,118 @@ async def test_stalled_history_retries(queue, monkeypatch):
     assert status["state"] == "retrying"
     assert status["error"] == "TimeoutError"
     assert status["worker"]["queue"] == {"retrying": 1}
+
+
+async def test_refresh_archive(queue):
+    jobs.control(DAY, "start")
+    with closing(jobs.connect()) as db:
+        await jobs.step(db)
+    old = jobs.control(DAY, "results")
+    assert old["state"] == "completed"
+    new = await server.start_stig_3pt_slate(DAY, force_refresh=True)
+    assert new["state"] == "queued" and new["done"] == 0
+    assert new == await server.start_stig_3pt_slate(DAY, force_refresh=True)
+    (run,) = new["archived_runs"]
+    result = await server.get_stig_3pt_results(DAY, archived_run=run)
+    assert old["players"] == result["players"]
+
+
+@pytest.mark.parametrize("attempts,matched", [(4, True), (5, False)])
+async def test_tracking_pipeline(queue, monkeypatch, attempts, matched):
+    async def feed(url, params):
+        style = params["GeneralRange"]
+        row = [
+            1,
+            "Curry",
+            1,
+            2 if style else 1,
+            1 if style else int("Tight" in params["CloseDefDistRange"]),
+        ]
+        return {
+            "resultSets": [
+                {"headers": ["PLAYER_ID", "PLAYER_NAME", "GP", "FG3A", "FG3M"], "rowSet": [row]}
+            ]
+        }
+
+    fetch = AsyncMock(side_effect=feed)
+    monkeypatch.setattr(server, "fetch_nba_data", fetch)
+    log = dict(GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
+    bulk = dict(
+        logs={"1": [log]},
+        zones={"1": {"corner": [1, 1], "above": [attempts - 1, 1]}},
+        shooting_cache={},
+    )
+    player = queue["players"][1]
+    player.update(status="Questionable", verified_factors={"fatigue_multiplier": 0.98})
+    for _ in range(2):
+        r = await jobs.project_one((queue, player, 30), "2026-27", "2026-12-17", bulk)
+        assert r["conditional_on_playing"]
+        assert (r["source"] == "STIG tracking") == matched
+        assert r["model"]["style"] and r["model"]["zones"]
+        assert r["model"]["simulations"] == 20000
+        assert r["model"]["adjustments"]["fatigue_multiplier"] == 0.98
+    assert fetch.await_count == 10
+
+
+def test_calibration_future_outcomes_do_not_change_fit():
+    from nba_mcp_server.calibration import holdout
+
+    records = [
+        dict(
+            date=f"2026-11-0{i}",
+            actual=i,
+            probabilities={f"{k}+": 1 / (k + 1) for k in range(1, 8)},
+        )
+        for i in range(1, 7)
+    ]
+    before = holdout(records)
+    records[-1]["actual"] = 0
+    after = holdout(records)
+    assert before["curve"] == after["curve"]
+    assert before["raw_brier"] != after["raw_brier"]
+
+
+def test_conditional_rotations():
+    from collections import defaultdict
+
+    players = [dict(id=str(i), displayName=str(i)) for i in range(8)]
+    players[0]["injuries"] = [{"status": "Questionable"}]
+    players[-1]["injuries"] = [{"status": "Doubtful"}]
+    logs = defaultdict(list)
+    for i in range(7):
+        logs[str(i)].append(dict(MIN=30, REB=4, AST=2, **{"3PT": 1}))
+    team = jobs.full_slate.project_team(
+        "GS",
+        "TOR",
+        players,
+        logs,
+        defaultdict(list),
+        {k: {"factor": 1} for k in jobs.full_slate.STATS},
+        [set(str(i) for i in range(1, 7))] * 10,
+        baseline=True,
+    )
+    assert len(team["scenarios"]) == 3
+    for scenario in team["scenarios"]:
+        assert sum(r["MIN"] for r in scenario["rows"]) == 240
+        assert scenario["rows"][-1]["MIN"] == 0
+        assert scenario["rows"][0]["MIN"] in ([0] if "0" in scenario["out"] else [34, 35])
+
+
+async def test_invalid_id_and_null_zone(monkeypatch):
+    from nba_mcp_server import tracking
+
+    team = {"players": [{"nba_id": "not-an-id"}]}
+    await tracking.context({"games": [[team]]}, "2026-27", DAY, {})
+    assert "nba_id" not in team["players"][0]
+    block = {
+        "headers": [
+            {"columnsToSkip": 1, "columnSpan": 3, "columnNames": ["Left Corner 3"]},
+            {"columnNames": ["PLAYER_ID", "FGM", "FGA", "FG_PCT"]},
+        ],
+        "rowSet": [[1, None, None, None]],
+    }
+    monkeypatch.setattr(
+        server, "fetch_nba_data", AsyncMock(side_effect=[None, {"resultSets": [block]}])
+    )
+    bulk = await tracking.inputs("2026-27", DAY)
+    assert not bulk["zones"] and "Left Corner" in bulk["zone_gaps"]["1"]

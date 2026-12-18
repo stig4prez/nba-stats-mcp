@@ -224,14 +224,13 @@ def project_team(team, opp, athletes, logs, allowed, cal, recent, *, baseline=Fa
                 injury_source="NBA 7:15pm ET" if report else "ESPN",
                 games=len(log),
                 weight=mean(r["MIN"] for r in log[-10:])
-                * (2 + sum(pid in game for game in recent))
-                / (2 + len(recent))
-                if log
-                else (
-                    5
+                * (
+                    1
                     if status.lower() in ("questionable", "day-to-day", "doubtful", "probable")
-                    else 0
-                ),
+                    else (2 + sum(pid in game for game in recent)) / (2 + len(recent))
+                )
+                if log
+                else 0,
             )
         )
     q = [
@@ -239,12 +238,11 @@ def project_team(team, opp, athletes, logs, allowed, cal, recent, *, baseline=Fa
         for p in players
         if p["status"].lower() in ("questionable", "day-to-day", "doubtful", "probable")
     ]
-    if baseline:
-        # The job projects only the all-available scenario. Avoid 2**N allocations.
-        q = []
+    if len({p["id"] for p in players}) != len(players):
+        raise ValueError("Duplicate roster entry")
     factors = {s: matchup(allowed, opp, s) for s in STATS}
     scenarios = []
-    for count in range(len(q) + 1):
+    for count in range(min(1, len(q)) + 1 if baseline else len(q) + 1):
         for excluded in combinations(q, count):
             minutes = balance(
                 {
@@ -312,6 +310,9 @@ async def run(day, *, rotations_only=False):
                 )
             output["games"].append(sides)
         if rotations_only:
+            for sides in output["games"]:
+                for team, opponent in (sides, sides[::-1]):
+                    team["opponent"] = opponent["team"]
             output["calibrationScope"] = "ESPN fallback per-minute rates only"
             return output
         from .tracking import attach

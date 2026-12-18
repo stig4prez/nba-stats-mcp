@@ -2539,46 +2539,15 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
     async def impl():
         if not 1 <= len(players) <= 100 or not 1 <= last_n_games <= 30:
             raise ValueError("Provide 1–100 players and 1–30 recent games")
-        async def tracking(n):
-            result = await get_three_point_tracking(season=args["season"], date_to=date_to, last_n_games=n, split="Closest Defender")
-            data = json.loads(result[0].text).get("data", {})
-            groups = data.get("groups", {})
-            if len(groups) != 4 or data.get("missing"):
-                return {}
-            index = {}
-            for group, rows in groups.items():
-                for row in rows:
-                    key = str(row["PLAYER_NAME"]).strip().casefold()
-                    index.setdefault(key, {})[group] = row
-                    index.setdefault(str(row["PLAYER_ID"]), {})[group] = row
-            return index
-        async def safe_tracking(n):
-            try:
-                return await tracking(n)
-            except Exception:
-                return {}
+        from .tracking import shooting_feeds
         cache = (_slate_inputs.get() or {}).get("shooting_cache", {})
-        if "distance" not in cache:
-            cache["distance"] = await safe_tracking(0), await safe_tracking(last_n_games)
-        base, recent = cache["distance"]
-        async def optional_style(split):
-            try:
-                result = await get_three_point_tracking(season=args["season"], date_to=date_to, split=split)
-                data = json.loads(result[0].text)["data"]
-                return {str(r["PLAYER_ID"]): r for r in data["groups"][split]}
-            except Exception:
-                return {}
-        async def opponent_rows():
-            try:
-                result = await get_opponent_assist_profile(season=args["season"], date_to=date_to)
-                return json.loads(result[0].text)["data"]["rows"]
-            except Exception:
-                return []
-        if "style" not in cache:
-            cache["style"] = (await optional_style("Catch and Shoot"),
-                              await optional_style("Pullups")) if base and recent else ({}, {})
-        catch, pull = cache["style"]
-        opponents = await opponent_rows() if any(p.get("opponent") for p in players) else []
+        if "feeds" not in cache:
+            cache["feeds"] = await shooting_feeds(args["season"], date_to, last_n_games)
+        base, recent, catch, pull, issues = cache["feeds"]
+        opponents = []
+        if any(p.get("opponent") and "defense_multiplier" not in p for p in players):
+            result = await get_opponent_assist_profile(season=args["season"], date_to=date_to)
+            opponents = (json.loads(result[0].text).get("data") or {}).get("rows", [])
         output = {"players": [], "missing": [], "calibrated": False}
         for p in players:
             name = str(p.get("player", "")).strip()
@@ -2586,17 +2555,22 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 key = name.casefold()
                 a, b = base.get(key, {}), recent.get(key, {})
                 def totals(groups):
-                    if len(groups) != 4:
+                    if not groups:
                         raise ValueError("Incomplete player distance splits")
                     attempts = sum(float(r["FG3A"]) for r in groups.values())
                     makes = sum(float(r["FG3M"]) for r in groups.values())
-                    gp = max(float(r["GP"]) for r in groups.values())
+                    counts = {float(r["GP"]) for r in groups.values()}
+                    if len(counts) != 1:
+                        raise ValueError("Conflicting defender appearance counts")
+                    gp = counts.pop()
                     if gp <= 0 or not 0 <= makes <= attempts:
                         raise ValueError("Invalid tracking totals")
                     return attempts, makes, gp
                 mismatch = None
                 source = "tracking_cross_checked"
                 try:
+                    if "season" in issues or "recent" in issues:
+                        raise ValueError("Incomplete distance feed")
                     aa, am, ag = totals(a)
                     ba, bm, bg = totals(b)
                     pid = str(next(iter(a.values()))["PLAYER_ID"])
@@ -2623,10 +2597,10 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 adjustments = {}
                 # Style splits overlap distance splits: use a bounded blend, never add attempts.
                 styles = [x for x in (catch.get(pid), pull.get(pid)) if x is not None]
-                if len(styles) == 2 and source == "tracking_cross_checked":
+                if len(styles) == 2:
                     sa = sum(float(x["FG3A"]) for x in styles)
                     smade = sum(float(x["FG3M"]) for x in styles)
-                    if 0 < sa <= aa and 0 <= smade <= sa and all(float(x["GP"]) == ag for x in styles):
+                    if 0 < sa <= aa and 0 <= smade <= am and 0 <= sa-smade <= aa-am and all(float(x["GP"]) == ag for x in styles):
                         style_pct = (smade+18)/(sa+50)
                         pct = .85*pct + .15*style_pct
                         adjustments["style_efficiency"] = {"attempts": sa, "makes": smade, "weight": .15, "catch": styles[0], "pullup": styles[1]}
@@ -2681,11 +2655,16 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                             p["corner_pct"] = (cm+50*pct)/(ca+50)
                             p["above_pct"] = (zm+50*pct)/(za+50)
                             adjustments["shot_zones"] = zones
+                        else:
+                            adjustments["shot_zone_unavailable"] = "No attempts or zone totals differ from logs"
                     except Exception as exc:
                         adjustments["shot_zone_unavailable"] = str(exc)
                 if p.get("opponent") and "shot_zones" in adjustments:
                     try:
-                        league_z = await _stig_opponent_zones(args["season"], date_to)
+                        if "opp_zones" not in cache:
+                            cache["opp_zones"] = {}
+                            cache["opp_zones"] = await _stig_opponent_zones(args["season"], date_to)
+                        league_z = cache["opp_zones"]
                         opp_z = league_z[str(_resolve_team(str(p["opponent"]))[0])]
                         factors = {}
                         for zone, field in (("corner","corner_pct"),("above","above_pct")):
@@ -2716,12 +2695,25 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                         adjustments["teammate_off"] = {"factor":p["role_multiplier"],"source":off["source"],"teammate":off["teammate"],"minutes":om,"caller_supplied":True}
                 supplied = ("corner_share", "corner_pct", "above_pct", "role_multiplier", "pace_multiplier", "defense_multiplier")
                 missing = [k for k in supplied if k not in p]
+                adjustments["feed_errors"] = issues
+                for label, groups in (("season", a), ("recent", b)):
+                    if len(groups) != 4:
+                        missing.append(f"{label}_distance_bins:{len(groups)}/4")
+                for label, feed in (("catch_and_shoot", catch), ("pull_up", pull)):
+                    if pid not in feed:
+                        missing.append(label)
+                if len(styles) == 2 and "style_efficiency" not in adjustments:
+                    missing.append("style_totals_or_games_unmatched")
+                if p.get("opponent") and "opponent_zone_efficiency" not in adjustments:
+                    missing.append("opponent_zone_efficiency")
+                if "fatigue_multiplier" in p:
+                    adjustments["fatigue_multiplier"] = p["fatigue_multiplier"]
                 row = await asyncio.to_thread(project, minutes=float(p["minutes"]), attempts_per_minute=rate,
                     corner_share=float(p.get("corner_share", 0.0)), corner_pct=float(p.get("corner_pct", pct)),
                     above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
-                    pace_multiplier=float(p.get("pace_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
+                    pace_multiplier=float(p.get("pace_multiplier", 1))*float(p.get("fatigue_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
                 row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
-                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "fallback_reason": mismatch, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": len(styles) == 2, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
+                    "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "fallback_reason": mismatch, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": "style_efficiency" in adjustments, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
                 for field in ("line", "mkb"):
                     if p.get(field) is not None:
                         value = float(p[field])
@@ -2774,7 +2766,7 @@ async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=
     if not 0 <= actual_m <= actual_a:
         raise ValueError("Invalid box score shooting totals")
     if not fallback and (actual_a != attempts or actual_m != makes):
-        raise ValueError("Tracking and game log shot totals differ; refusing unmatched minutes")
+        raise ValueError(f"shot totals differ ({full=}): tracking A/M {attempts}/{makes} vs box {actual_a}/{actual_m} over {gp} appearances")
     return {"minutes": sum(minutes(r) for r in selected), "games": len(selected),
             "game_ids": ids, "attempts": actual_a, "makes": actual_m, "match_status": "box_score_only" if fallback else "appearance_count_and_shot_totals_match",
             "exact_tracking_game_ids_available": False}
@@ -2784,6 +2776,8 @@ async def _stig_matched_minutes(pid, season, date_to, gp, attempts, makes, full=
 async def _stig_zone_profile(pid, season, date_to):
     bulk = _slate_inputs.get()
     if bulk is not None:
+        if str(pid) not in bulk["zones"]:
+            raise ValueError(bulk.get("zone_gaps", {}).get(str(pid), "No NBA location row"))
         return bulk["zones"][str(pid)]
     params = {"PlayerID": pid, "TeamID": 0, "Season": season, "SeasonType": "Regular Season",
               "ContextMeasure": "FGA", "LeagueID": "00", "DateTo": _assist_cutoff(date_to),
@@ -2843,6 +2837,9 @@ async def _stig_opponent_zones(season, date_to):
 async def _stig_teammate_absence(pid, teammate_id, season, date_to):
     # Whole-game absence proxy, not possession-level on/off.
     async def logs(player):
+        bulk = _slate_inputs.get()
+        if bulk is not None:
+            return bulk["logs"].get(str(player), [])
         params = {"PlayerID": player, "Season": season, "SeasonType": "Regular Season",
                   "DateFrom": "", "DateTo": _assist_cutoff(date_to), "LeagueID": "00"}
         return _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/playergamelog", params), "GAME_DATE")
@@ -2864,6 +2861,8 @@ async def _stig_teammate_absence(pid, teammate_id, season, date_to):
     if len(teams) != 1 or len({team(r) for r in own}) != 1 or len({team(r) for r in other}) != 1:
         raise ValueError("Ambiguous team tenure")
     def dt(r):
+        if "-" in str(r["GAME_DATE"]):
+            return datetime.fromisoformat(r["GAME_DATE"])
         return datetime.strptime(str(r["GAME_DATE"]).upper(), "%b %d, %Y")
     start, end = min(map(dt,other)), max(map(dt,other))
     played = {gid(r) for r in other if mins(r)>0}
@@ -2905,7 +2904,7 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
                     w=min(.5,rm/400)
                     rate=(1-w)*sa/sm+w*ra/rm
                     pct=(1-w)*(sg+18)/(sa+50)+w*(rg+18)/(ra+50)
-                    pred=await asyncio.to_thread(project, min(48,rm/len(recent)),rate,0,pct,pct,simulations=2000)
+                    pred=await asyncio.to_thread(project, min(48,rm/len(recent)),rate,0,pct,pct,simulations=20000)
                     records.append({"player":player,"date":dt(target).isoformat()[:10],"actual":float(target["FG3M"]),"actual_attempts":float(target["FG3A"]),"stig":pred["makes"],"attempts":pred["attempts"],"season_avg":sg/len(h),"recent_avg":rg/len(recent),"probabilities":pred["probabilities"]})
             except Exception as exc:
                 missing.append({"player":player,"error":str(exc)})
@@ -2921,7 +2920,8 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
                     bins.append({"n":len(group),"mean_probability":sum(r["probabilities"][key] for r in group)/len(group),"observed":sum(r["actual"]>=k for r in group)/len(group)})
             if n:
                 calibration[key]={"brier":sum((r["probabilities"][key]-(r["actual"]>=k))**2 for r in records)/n,"bins":bins}
-        return "Chronological core-only backtest; conditional on appearance; no matchup or injury validation",{"n":n,"mae":mae,"attempt_mae":sum(abs(r["attempts"]-r["actual_attempts"]) for r in records)/n if n else None,"calibration":calibration,"missing":missing,"records":records,"calibrated":False}
+        from .calibration import holdout
+        return "Chronological core-only backtest; conditional on appearance; no matchup or injury validation",{"holdout":holdout(records),"n":n,"mae":mae,"attempt_mae":sum(abs(r["attempts"]-r["actual_attempts"]) for r in records)/n if n else None,"calibration":calibration,"missing":missing,"records":records,"calibrated":False}
     return await _tool_impl("get_stig_three_point_backtest",args,impl)
 
 
@@ -3009,9 +3009,9 @@ async def _shooting_control(day, action, offset=0):
 
 
 @mcp.tool()
-async def start_stig_3pt_slate(day: str) -> dict:
+async def start_stig_3pt_slate(day: str, force_refresh: bool = False) -> dict:
     """Queue one STIG-3PT job per NBA date (YYYY-MM-DD)."""
-    return await _shooting_control(day, "start")
+    return await _shooting_control(day, "refresh" if force_refresh else "start")
 
 
 @mcp.tool()
@@ -3027,8 +3027,11 @@ async def resume_stig_3pt_slate(day: str) -> dict:
 
 
 @mcp.tool()
-async def get_stig_3pt_results(day: str, offset: int = 0) -> dict:
+async def get_stig_3pt_results(day: str, offset: int = 0, archived_run: int | None = None) -> dict:
     """Read up to 20 committed STIG-3PT rows starting at zero-based offset."""
+    if archived_run is not None:
+        from .shooting_jobs import archive
+        return await asyncio.to_thread(archive, day, archived_run, offset)
     return await _shooting_control(day, "results", offset)
 
 

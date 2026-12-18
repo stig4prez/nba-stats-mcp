@@ -28,6 +28,10 @@ def connect():
             day TEXT PRIMARY KEY, state TEXT DEFAULT 'queued', snapshot TEXT,
             total INTEGER DEFAULT 0, done INTEGER DEFAULT 0,
             failures INTEGER DEFAULT 0, due REAL DEFAULT 0, error TEXT);
+        CREATE TABLE IF NOT EXISTS shooting_archive(
+            run INTEGER PRIMARY KEY, day TEXT, archived REAL, snapshot TEXT);
+        CREATE TABLE IF NOT EXISTS archived_rows(
+            run INTEGER, position INTEGER, result TEXT, PRIMARY KEY(run,position));
         CREATE TABLE IF NOT EXISTS shooting_worker(
             id INTEGER PRIMARY KEY, heartbeat REAL);
         CREATE TABLE IF NOT EXISTS shooting_rows(
@@ -55,7 +59,20 @@ async def heartbeat(db):
 def control(day, action="status", offset=0):
     day = date.fromisoformat(day).isoformat()
     with closing(connect()) as db, db:
-        if action == "start":
+        if action == "refresh":
+            db.execute("BEGIN IMMEDIATE")
+            saved = db.execute(
+                "INSERT INTO shooting_archive(day,archived,snapshot) SELECT day,?,snapshot FROM shooting_jobs WHERE day=? AND state='completed'",
+                (time.time(), day),
+            )
+            if saved.rowcount:
+                db.execute(
+                    "INSERT INTO archived_rows SELECT ?,position,result FROM shooting_rows WHERE day=?",
+                    (saved.lastrowid, day),
+                )
+                db.execute("DELETE FROM shooting_rows WHERE day=?", (day,))
+                db.execute("DELETE FROM shooting_jobs WHERE day=?", (day,))
+        if action in ("start", "refresh"):
             db.execute("INSERT OR IGNORE INTO shooting_jobs(day) VALUES(?)", (day,))
         if action == "resume":
             db.execute(
@@ -70,6 +87,9 @@ def control(day, action="status", offset=0):
         ).fetchone()
         result = dict(row) if row else {"day": day, "state": "unknown"}
         result["worker"] = diagnostics(db)
+        result["archived_runs"] = [
+            r[0] for r in db.execute("SELECT run FROM shooting_archive WHERE day=?", (day,))
+        ]
         if not row:
             return result
         result.update(calibrated=False, dashboard="/stig/" + day)
@@ -78,6 +98,21 @@ def control(day, action="status", offset=0):
                 raise ValueError("Negative offset")
             result["players"] = read_rows(db, day, offset, 20)
         return result
+
+
+def archive(day, run, offset):
+    if offset < 0:
+        raise ValueError("Negative offset")
+    with closing(connect()) as db:
+        if not db.execute(
+            "SELECT 1 FROM shooting_archive WHERE day=? AND run=?", (day, run)
+        ).fetchone():
+            raise ValueError("Unknown archived run")
+        rows = db.execute(
+            "SELECT result FROM archived_rows WHERE run=? AND position>=? ORDER BY position LIMIT 20",
+            (run, offset),
+        )
+        return dict(day=day, archived_run=run, players=[json.loads(r[0]) for r in rows])
 
 
 def read_rows(db, day, offset, limit):
@@ -103,30 +138,93 @@ async def project_one(item, season, cutoff, bulk):
     pid = p.get("nba_id")
     result = dict(
         id=p["id"],
+        source="Unavailable",
+        verified_by=p.get("verified_by"),
+        injury_source=p.get("injury_source"),
+        scenario_minutes={
+            str(s["out"][0]): next(r["MIN"] for r in s["rows"] if r["id"] == p["id"])
+            for s in team["scenarios"][1:]
+            if len(s["out"]) == 1
+        },
         player=p["name"],
         team=team["team"],
         nba_id=pid,
         status=p["status"],
         minutes=minutes if p["games"] else None,
     )
+    errors = []
     if not p["games"] or not minutes:
-        return dict(result, missing="No supported positive rotation minutes")
-    if not pid or not bulk["logs"].get(pid):
-        return dict(result, missing="Missing verified identity or NBA history")
-    inputs = dict(player=pid, minutes=minutes, defense_multiplier=team["matchup"]["3PT"])
-    for field in ("pace_multiplier", "role_multiplier"):
-        if field in p.get("verified_factors", {}):
-            inputs[field] = p["verified_factors"][field]
+        errors.append("No supported positive rotation minutes")
+    if not pid:
+        errors.append("Unverified NBA identity")
+    elif not bulk["logs"].get(pid):
+        errors.append("Missing NBA history")
+    if errors:
+        return dict(result, missing=", ".join(errors))
+    inputs = dict(
+        player=pid,
+        minutes=minutes,
+        rotation_minutes=minutes,
+        rotation_source="ESPN balanced rotation",
+        defense_multiplier=team["matchup"]["3PT"],
+    )
+    if team.get("opponent"):
+        inputs["opponent"] = team.get("opponent_id") or tracking.CODES.get(
+            team["opponent"], team["opponent"]
+        )
+    absent = [
+        x
+        for x in team["players"]
+        if x.get("nba_id")
+        and x["status"].lower() in ("out", "suspended", "out for season")
+        and x.get("weight")
+    ]
+    if absent:
+        inputs["absent_teammate_id"] = max(absent, key=lambda x: x["weight"])["nba_id"]
+    inputs.update(p.get("verified_factors", {}))
+    if team.get("pace_multiplier"):
+        inputs.setdefault("pace_multiplier", team["pace_multiplier"])
     model = (await tracking.predict([inputs], season, cutoff, bulk, shooting=True))[pid]
     if "3PT" not in model:
-        return dict(result, missing="Insufficient shooting data")
+        return dict(result, missing=model["missing"]["3PT"])
     shot = model["3PT"]
+    result["source"] = shot["source"]
+    result["conditional_on_playing"] = p["status"].lower() in (
+        "questionable",
+        "doubtful",
+        "day-to-day",
+        "probable",
+    )
+    shot["factors"] = inputs
+    shot["factor_source"] = p.get("factor_source")
+    gaps = shot["missing_adjustments"]
+    if p.get("verified_by") != "NBA roster":
+        gaps.append("NBA roster confirmation")
+    if "fatigue_multiplier" not in inputs:
+        gaps.append("fatigue_multiplier")
+    if team.get("pace_error") and "pace_multiplier" not in inputs:
+        gaps.append(team["pace_error"])
+    if bulk.get("zone_error"):
+        gaps.append(bulk["zone_error"])
     if not shot["style"]:
         shot["missing_adjustments"].append("style_tracking")
     if p["status"].lower() == "unlisted":
         shot["missing_adjustments"].append("injury_status")
     if shot["reason"]:
         shot["missing_adjustments"].append("matched_distance_tracking")
+    result["inputs"] = [
+        label
+        for label, enabled in (
+            ("distance totals", not shot["reason"]),
+            ("style", shot["style"]),
+            ("zones", shot["zones"]),
+            ("pace", "pace_multiplier" in inputs),
+            ("role", "role_multiplier" not in gaps),
+            ("defense", "defense_multiplier" in inputs),
+            ("fatigue", "fatigue_multiplier" in inputs),
+        )
+        if enabled
+    ]
     return dict(
         result,
         attempts=shot["attempts"],
@@ -156,6 +254,7 @@ async def process(db, job):
         raise RuntimeError("NBA history unavailable")
     if not job["snapshot"]:
         await asyncio.wait_for(tracking.identify(snapshot, season, bulk), STAGE_TIMEOUT)
+        await tracking.context(snapshot, season, cutoff, bulk)
         # Optional operator-reviewed pregame factors keyed by date and NBA ID.
         source = os.getenv("STIG_FACTORS")
         if source:
@@ -164,9 +263,10 @@ async def process(db, job):
             for _, p, _ in candidates(snapshot):
                 entry = factors.get(p.get("nba_id"), {})
                 if entry.get("source"):
+                    p["factor_source"] = entry["source"]
                     p["verified_factors"] = {
                         k: entry[k]
-                        for k in ("pace_multiplier", "role_multiplier")
+                        for k in ("pace_multiplier", "role_multiplier", "fatigue_multiplier")
                         if isinstance(entry.get(k), (int, float)) and 0 < entry[k] <= 3
                     }
         ids = [p["nba_id"] for _, p, _ in candidates(snapshot) if p.get("nba_id")]
@@ -193,8 +293,9 @@ async def process(db, job):
                 (start + len(batch), start + len(batch), day),
             )
         logger.info("STIG checkpoint %s %s/%s", day, start + len(batch), len(players))
-    with db:
-        db.execute("UPDATE shooting_jobs SET state='completed',error=NULL WHERE day=?", (day,))
+    if not players:
+        with db:
+            db.execute("UPDATE shooting_jobs SET state='completed',error=NULL WHERE day=?", (day,))
     logger.info("STIG completed %s", day)
 
 
@@ -262,7 +363,8 @@ def progress(day):
             status["players"] = [
                 {k: v for k, v in r.items() if k != "model"}
                 | {
-                    "source": r.get("model", {}).get("source"),
+                    "source": r.get("source") or r.get("model", {}).get("source") or "Unavailable",
+                    "reason": r.get("model", {}).get("reason"),
                     "gaps": r.get("model", {}).get("missing_adjustments", []),
                 }
                 for r in read_rows(db, day, 0, status["done"])
