@@ -1,27 +1,24 @@
 # STIG-3PT slate jobs on Render
 
-1. Deploy this branch to one always-on Linux web instance. Mount a persistent disk at
-   `/var/data`. Back up any existing database and move it to the mount while stopped
-   if retaining prior slates. Render disks belong to one service.
-2. Set `STIG_DB=/var/data/stig-slate.sqlite3` and
-   `STIG_CACHE_PATH=/var/data/stig-nba-cache.sqlite3`. Use the installed package
-   or set `PYTHONPATH=src`. Keep secrets in Render. Leave stale responses disabled.
-3. Prefix the existing web start command with
-   `bash scripts/with-shooting-worker.sh `. For shell expressions pass
-   `bash -c 'exec ...'` as the command. Keep the existing transport, host and port.
-   The wrapper starts a separate Python worker and exits if either process dies.
-   Render restarts the service. A Linux file lock limits execution to one worker.
-   Without the worker, requests stay queued.
+1. Keep the existing free Linux web service, build command and secure MCP start command unchanged.
+   The console entry point starts the worker on the server event loop. No wrapper or separate service is needed.
+2. Use the default local SQLite database or set STIG_DB to a writable file. Free Render instances
+   sleep when idle and can lose local files on spin-down, restart or deploy. Resume requires the
+   same database. Requeue missing dates after waking the service and export important results.
+3. Check logs for Starting STIG worker and a heartbeat every 30 seconds. The status tool returns
+   worker.heartbeat (Unix seconds) and worker.queue counts by state. If stale for over 90 seconds
+   while awake, check lock and database errors. The lock owner resumes interrupted running jobs.
+   Slate, history, identity and individual player awaits time out after 15 minutes each.
 4. Start with `start_stig_3pt_slate(day="YYYY-MM-DD")`. Check
    `check_stig_3pt_slate`, open `/stig/YYYY-MM-DD`, and page
    `get_stig_3pt_results(day, offset=0)` in increments of 20 through done.
    Start is idempotent even after completion. Check Render memory and disk usage
-   on a full slate before rollout. Restart mid-job and verify committed rows persist.
-   Retain disk backups. Job and ESPN history tables accumulate across dates.
+   on a full slate before rollout. Check committed rows through the results tool.
+   Job and ESPN history tables accumulate across dates.
 5. Failed attempts wait 130 seconds times consecutive failures, allowing the NBA
    circuit breaker to reset. After five failures use `resume_stig_3pt_slate(day)`
    after correcting the upstream issue. Resume also skips a pending delay.
-   Roll back by restoring the previous start command and release, retaining the disk.
+   Roll back by restoring the previous release.
 
 ## Coverage
 

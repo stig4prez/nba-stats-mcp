@@ -92,3 +92,18 @@ async def test_automatic_retry_and_manual_resume(queue, monkeypatch):
         jobs.tracking.inputs.return_value = {"logs": {"unused": [{}]}}
         assert await jobs.step(db)
         assert jobs.control(DAY)["state"] == "completed"
+
+
+async def test_stalled_history_retries(queue, monkeypatch):
+    async def stalled(*args):
+        await jobs.asyncio.Event().wait()
+
+    monkeypatch.setattr(jobs.tracking, "inputs", stalled)
+    monkeypatch.setattr(jobs, "STAGE_TIMEOUT", 0.1)
+    jobs.control(DAY, "start")
+    with closing(jobs.connect()) as db:
+        assert await jobs.step(db)
+    status = jobs.control(DAY)
+    assert status["state"] == "retrying"
+    assert status["error"] == "TimeoutError"
+    assert status["worker"]["queue"] == {"retrying": 1}
