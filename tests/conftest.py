@@ -23,6 +23,7 @@ def mock_httpx_response():
         response.status_code = status_code
         response.json.return_value = json_data or {}
         response.text = str(json_data) if json_data else ""
+        response.content = response.text.encode()
         response.raise_for_status = Mock()
         if status_code >= 400:
             import httpx

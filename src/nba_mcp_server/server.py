@@ -2908,6 +2908,28 @@ async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], s
     return await _tool_impl("get_stig_reb_ast_backtest",args,impl)
 
 # ==================== Entrypoints ====================
+@mcp.tool(description="Build a full NBA slate from current ESPN rosters and completed regular season boxes. Use YYYY-MM-DD. Returns ESPN IDs and all team availability scenarios.")
+async def get_stig_full_slate(day: str) -> list[TextContent]:
+    from .full_slate import run
+
+    async def impl():
+        result = await run(datetime.strptime(day, "%Y-%m-%d").date())
+        return f"{len(result['games'])} games. Dashboard at /stig/{result['date']}", result
+
+    return await _tool_impl("get_stig_full_slate", {"day": day}, impl)
+
+
+@mcp.custom_route("/stig/{day}", methods=["GET"])
+async def stig_dashboard(request):
+    from starlette.responses import HTMLResponse
+    from .full_slate import dashboard, saved
+
+    data = await asyncio.to_thread(saved, request.path_params["day"])
+    if not data:
+        return HTMLResponse("Run get_stig_full_slate for this date first.", status_code=404)
+    return HTMLResponse(dashboard(data))
+
+
 
 
 async def async_main() -> None:

@@ -216,3 +216,4 @@ plans/
 PROGRESS.md
 ENDPOINT_VERIFICATION.md
 DO_NOT_USE
+stig-slate.sqlite3*

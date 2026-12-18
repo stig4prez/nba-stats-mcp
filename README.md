@@ -342,3 +342,33 @@ Contributions welcome! Please submit a Pull Request.
 >- 🌐 Website: [duanlightfoot.com](https://duanlightfoot.com)
 >- 📺 YouTube: [@LabEveryday](https://www.youtube.com/@LabEveryday)
 >- 🐙 GitHub: [@labeveryday](https://github.com/labeveryday)
+
+## STIG full slate
+
+Call `get_stig_full_slate(day="2026-12-18")` on the MCP server or run
+`python -m nba_mcp_server.full_slate 2026-12-18` to write a standalone HTML dashboard.
+The HTTP server serves completed results at `/stig/YYYY-MM-DD`. The December 18,
+2026 pregame snapshot is bundled as a fallback. A new run replaces the saved
+result only after every team succeeds.
+
+The separate full-slate model uses ESPN identifiers, current roster injury
+reports and completed regular-season box scores from participating teams'
+schedules. Use for current-season pregame slates. Rerunning a past date uses
+today's roster, so it cannot recreate historical injury reports. The existing
+NBA tracking tools retain their own models and IDs.
+
+* Requests run five at a time with up to four attempts for transient failures.
+  Repeat the call to resume. Schedule and roster inputs expire after 15 minutes.
+  Completed boxes and finished slates persist in SQLite. Set `STIG_DB` to a
+  writable file on a persistent volume for durability across Render replacements.
+  The default file is `stig-slate.sqlite3` in the working directory.
+* Minutes use recent playing time and appearance frequency, normalized to 240
+  with a 48-minute cap. Uncertain players default to IN. All combinations of
+  questionable, doubtful and day-to-day statuses are available per team.
+  An uncertain player without history gets a provisional weight of five when IN.
+  Missing statistical projections stay null.
+* REB, AST and made threes blend season and last-ten per-minute rates equally.
+  Each opponent allowance is shrunk toward the sample mean by ten games and
+  limited to ±20%. Calibration compares actual totals with prior-date estimates
+  conditional on minutes after five appearances, adding 100 to both totals
+  before taking their ratio. This estimates aggregate bias, not hit probabilities.

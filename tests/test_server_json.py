@@ -1,5 +1,6 @@
 """JSON-first tests for nba_mcp_server.server v0.3.0."""
 
+from datetime import date
 import json
 from unittest.mock import patch
 
@@ -34,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 21
+        assert len(tools) == 33
 
 
 class TestNameResolution:
@@ -142,7 +143,7 @@ class TestJsonEnvelope:
                 "gameDates": [{
                     "games": [{
                         "gameId": "0022500123",
-                        "gameDateTimeEst": "2025-10-21T00:00:00Z",
+                        "gameDateTimeEst": date.today().isoformat() + "T00:00:00Z",
                         "gameStatus": 3,
                         "gameStatusText": "Final",
                         "homeTeam": {"teamId": 1610612747, "teamCity": "Los Angeles", "teamName": "Lakers"},
@@ -235,7 +236,7 @@ class TestFetchNBAData:
 class TestAllToolsImplemented:
     @pytest.mark.asyncio
     async def test_all_tools_return_valid_json(self):
-        """Verify all 21 tools return valid JSON envelopes."""
+        """Verify all registered tools return valid JSON envelopes."""
         import nba_mcp_server.server as srv
 
         with patch("nba_mcp_server.server.fetch_nba_data") as mock_fetch:
@@ -243,9 +244,16 @@ class TestAllToolsImplemented:
 
             tools = await mcp.list_tools()
             tool_names = [t.name for t in tools]
-            assert len(tool_names) == 21
+            assert len(tool_names) == 33
 
             sample_args = {
+                "get_stig_full_slate": {"day": "invalid"},
+                "get_assist_connections": {"player_id": 2544, "team": "Lakers"},
+                "get_stig_slate_rankings": {"players": []},
+                "get_stig_three_point_projection": dict(minutes=20, attempts_per_minute=.1, corner_share=.2, corner_pct=.4, above_pct=.3),
+                "get_stig_three_point_slate": {"players": []},
+                "get_stig_three_point_backtest": {"players": []},
+                "get_stig_reb_ast_backtest": {"players": [], "game_dates": []},
                 "resolve_team_id": {"query": "Lakers", "limit": 3},
                 "resolve_player_id": {"query": "LeBron", "limit": 3},
                 "get_scoreboard": {"date": "20250101"},
