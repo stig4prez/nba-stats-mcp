@@ -146,7 +146,7 @@ def parse(raw, day, key):
     return data
 
 
-def restore(data):
+def restore(data, *, enqueue=True):
     day = data["day"]
     with closing(jobs.connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -169,7 +169,8 @@ def restore(data):
             ((day, i, encode(row).decode()) for i, row in enumerate(data["players"])),
         )
         require(encode(read(db, day)) == encode(data))
-        jobs.enqueue_backup(db, day)
+        if enqueue:
+            jobs.enqueue_backup(db, day)
         return "restored"
 
 
@@ -236,16 +237,20 @@ async def endpoint(request):
         return Response(status_code=503, headers=headers)
 
 
-def upload(repo, token, data, key):
+def repository(repo):
     require(
         re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", repo)
         and repo.split("/")[1] not in (".", "..")
     )
+    return "https://api.github.com/repos/" + repo
+
+
+def upload(repo, token, data, key):
     validate(data, data["day"])
     envelope = sign(data, key)
     body = encode(envelope)
     require(len(body) <= LIMIT)
-    base = "https://api.github.com/repos/" + repo
+    base = repository(repo)
     url = f"{base}/contents/stig/{data['day']}/{envelope['sha256']}.json"
     with httpx.Client(
         headers={"Authorization": "Bearer " + token}, timeout=30, trust_env=False
@@ -311,3 +316,88 @@ async def sender():
         except Exception:
             log.error("STIG backup queue unavailable")
         await asyncio.sleep(5)
+
+
+DEC18_DIGEST = "39742e1842788c9028ef7b3ea953b386c82870f06a05f05973d855d8a5a90887"
+
+
+def protected_days():
+    with closing(jobs.connect()) as db:
+        return {
+            row[0]
+            for row in db.execute(
+                "SELECT day FROM shooting_jobs UNION SELECT day FROM shooting_rows "
+                "UNION SELECT day FROM shooting_archive"
+            )
+        }
+
+
+async def download(client, url, limit=1024 * 1024):
+    media = (
+        "application/vnd.github.raw+json"
+        if url.endswith(".json")
+        else "application/vnd.github+json"
+    )
+    headers = {"Accept": media, "Accept-Encoding": "identity"}
+    async with client.stream("GET", url, headers=headers) as response:
+        response.raise_for_status()
+        require(response.headers.get("Content-Encoding", "identity") == "identity")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            require(len(body) + len(chunk) <= limit)
+            body.extend(chunk)
+        return body
+
+
+def import_remote(body, day, digest, key):
+    data = parse(body, day, key)
+    require(sha(encode(data)) == digest)
+    result = restore(data, enqueue=False)
+    log.warning("STIG recovery %s %s rows=%d sha256=%s", day, result, data["done"], digest)
+
+
+async def recover():
+    started = time.monotonic()
+    protected = await asyncio.to_thread(protected_days)
+    log.warning("STIG database ready in %.3fs", time.monotonic() - started)
+    key = signing_key()
+    repo = os.getenv("STIG_BACKUP_REPO")
+    token = os.getenv("STIG_GITHUB_TOKEN")
+    if not (key and repo and token):
+        log.warning("STIG recovery disabled: missing configuration")
+        return
+
+    base = repository(repo)
+    root = base + "/contents/stig"
+    async with httpx.AsyncClient(
+        headers={"Authorization": "Bearer " + token}, timeout=5, trust_env=False
+    ) as client:
+        require(json.loads(await download(client, base))["private"] is True)
+        entries = json.loads(await download(client, root))
+        days = {
+            e["name"]
+            for e in entries
+            if e["type"] == "dir" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", e["name"])
+        }
+        for day in sorted(days - protected, key=lambda d: (d == DAY, d), reverse=True):
+            try:
+                directory = f"{root}/{day}"
+                files = json.loads(await download(client, directory))
+                digests = {
+                    e["name"][:-5]
+                    for e in files
+                    if e["type"] == "file" and re.fullmatch(r"[a-f0-9]{64}\.json", e["name"])
+                }
+                if day == DAY and DEC18_DIGEST in digests:
+                    digest = DEC18_DIGEST
+                elif len(digests) == 1:
+                    digest = digests.pop()
+                else:
+                    log.warning("STIG recovery requires manual backup selection for %s", day)
+                    continue
+                body = await download(client, f"{directory}/{digest}.json", LIMIT)
+                await asyncio.to_thread(import_remote, body, day, digest, key)
+                del body
+            except Exception as exc:
+                log.warning("STIG recovery skipped %s (%s)", day, type(exc).__name__)
+    log.warning("STIG recovery scan finished in %.3fs", time.monotonic() - started)

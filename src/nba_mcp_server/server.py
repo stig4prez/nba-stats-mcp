@@ -22,14 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import hashlib
-import sqlite3
 import difflib
+import hashlib
 import json
 import logging
 import os
 import random
 import re
+import sqlite3
 import ssl
 import time
 from dataclasses import dataclass
@@ -39,7 +39,11 @@ from typing import Any, Optional
 import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.types import TextContent, ToolAnnotations
+
 from nba_mcp_server import nhl, nhl_study, oddspapi
+from nba_mcp_server.startup import mark as _startup
+
+_startup("dependencies imported")
 
 # Configure logging
 log_level = os.getenv("NBA_MCP_LOG_LEVEL", "WARNING").upper()
@@ -2551,13 +2555,14 @@ async def get_stig_three_point_projection(minutes: float, attempts_per_minute: f
 async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str | None = None, date_to: str = "", last_n_games: int = 10) -> list[TextContent]:
     if date_to and "/" in date_to:
         date_to = datetime.strptime(date_to, "%m/%d/%Y").strftime("%Y-%m-%d")
-    from .stig_3pt import project
     import math
+
+    from .stig_3pt import project
     args = {"season": season or get_current_season(), "date_to": date_to, "last_n_games": last_n_games}
     async def impl():
         if not 1 <= len(players) <= 100 or not 1 <= last_n_games <= 30:
             raise ValueError("Provide 1–100 players and 1–30 recent games")
-        from .tracking import shooting_feeds, player_feeds, retry_input
+        from .tracking import player_feeds, retry_input, shooting_feeds
         bulk = _slate_inputs.get()
         cache = bulk.get("shooting_cache", {}) if bulk is not None else {}
         feeds = await shooting_feeds(args["season"], date_to, last_n_games, cache=cache)
@@ -2951,7 +2956,6 @@ async def get_stig_three_point_backtest(players: list[str], season: str = "2025-
 @mcp.tool(description="Walk-forward rebound and assist backtest using historical tracking and box scores. Supply season and target game dates (max 5 per call). Conditional on appearance; neutral matchup factors.")
 async def get_stig_reb_ast_backtest(players: list[str], game_dates: list[str], season: str = "2025-26", mode: str = "combined") -> list[TextContent]:
     from datetime import timedelta
-    import math
     args = {"season":season,"game_dates":game_dates,"mode":mode}
     async def impl():
         if mode not in ("reb", "ast", "combined"):
@@ -3058,6 +3062,13 @@ async def get_stig_3pt_results(day: str, offset: int = 0, archived_run: int | No
     return await _shooting_control(day, "results", offset)
 
 
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(request):
+    from starlette.responses import PlainTextResponse
+
+    return PlainTextResponse("ok", headers={"Cache-Control": "no-store"})
+
+
 @mcp.custom_route("/admin/stig/{day}/backup", methods=["GET", "POST"])
 async def stig_backup(request):
     from .shooting_backups import endpoint
@@ -3068,6 +3079,7 @@ async def stig_backup(request):
 @mcp.custom_route("/stig/{day}/shooting", methods=["GET"])
 async def shooting_progress(request):
     from starlette.responses import JSONResponse
+
     from .shooting_jobs import progress
     return JSONResponse(await asyncio.to_thread(progress, request.path_params["day"],
                                                 details=request.query_params.get("details") == "1"),
@@ -3077,11 +3089,12 @@ async def shooting_progress(request):
 @mcp.custom_route("/stig/{day}", methods=["GET"])
 async def stig_dashboard(request):
     from starlette.responses import HTMLResponse
+
     from .full_slate import dashboard, saved
 
     data = await asyncio.to_thread(saved, request.path_params["day"])
     if not data:
-        from .shooting_jobs import dashboard_data, control
+        from .shooting_jobs import control, dashboard_data
         day = request.path_params["day"]
         data = await asyncio.to_thread(dashboard_data, day)
         if not data:
@@ -3102,13 +3115,25 @@ async def async_main() -> None:
     await serve("stdio")
 
 
-async def serve(transport):
+async def background():
+    from .shooting_backups import recover
     from .shooting_jobs import worker
 
+    _startup("database and recovery begin")
+    try:
+        await asyncio.wait_for(recover(), timeout=30)
+    except Exception as exc:
+        _startup(f"recovery unavailable ({type(exc).__name__})")
+    _startup("starting queue worker")
+    await worker()
+
+
+async def serve(transport):
+    _startup(f"transport {transport}")
     from .shooting_backups import sender
 
     backups = asyncio.create_task(sender(), name="stig-backups")
-    task = asyncio.create_task(worker(), name="stig-shooting")
+    task = asyncio.create_task(background(), name="stig-shooting")
     try:
         run = {
             "stdio": mcp.run_stdio_async,
