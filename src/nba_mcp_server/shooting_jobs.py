@@ -12,6 +12,8 @@ from datetime import date, timedelta
 from . import full_slate, tracking
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+STAGE_TIMEOUT = 900
 
 
 def path():
@@ -26,10 +28,28 @@ def connect():
             day TEXT PRIMARY KEY, state TEXT DEFAULT 'queued', snapshot TEXT,
             total INTEGER DEFAULT 0, done INTEGER DEFAULT 0,
             failures INTEGER DEFAULT 0, due REAL DEFAULT 0, error TEXT);
+        CREATE TABLE IF NOT EXISTS shooting_worker(
+            id INTEGER PRIMARY KEY, heartbeat REAL);
         CREATE TABLE IF NOT EXISTS shooting_rows(
             day TEXT, position INTEGER, result TEXT, PRIMARY KEY(day, position));
     """)
     return db
+
+
+def diagnostics(db):
+    beat = db.execute("SELECT heartbeat FROM shooting_worker WHERE id=1").fetchone()
+    return {
+        "heartbeat": beat[0] if beat else None,
+        "queue": dict(db.execute("SELECT state,count(*) FROM shooting_jobs GROUP BY state")),
+    }
+
+
+async def heartbeat(db):
+    while True:
+        with db:
+            db.execute("INSERT OR REPLACE INTO shooting_worker VALUES(1,?)", (time.time(),))
+        logger.info("STIG worker %s", diagnostics(db))
+        await asyncio.sleep(30)
 
 
 def control(day, action="status", offset=0):
@@ -48,9 +68,10 @@ def control(day, action="status", offset=0):
                           FROM shooting_jobs WHERE day=?""",
             (day,),
         ).fetchone()
+        result = dict(row) if row else {"day": day, "state": "unknown"}
+        result["worker"] = diagnostics(db)
         if not row:
-            return {"day": day, "state": "unknown"}
-        result = dict(row)
+            return result
         result.update(calibrated=False, dashboard="/stig/" + day)
         if action == "results":
             if offset < 0:
@@ -117,6 +138,7 @@ async def project_one(item, season, cutoff, bulk):
 
 async def process(db, job):
     day = job["day"]
+    logger.info("STIG processing %s state=%s checkpoint=%s", day, job["state"], job["done"])
     target = date.fromisoformat(day)
     cutoff = (target - timedelta(days=1)).isoformat()
     year = target.year - int(target.month < 7)
@@ -126,14 +148,14 @@ async def process(db, job):
     snapshot = (
         json.loads(job["snapshot"])
         if job["snapshot"]
-        else await full_slate.run(target, rotations_only=True)
+        else await asyncio.wait_for(full_slate.run(target, rotations_only=True), STAGE_TIMEOUT)
     )
-    bulk = await tracking.inputs(season, cutoff)
+    bulk = await asyncio.wait_for(tracking.inputs(season, cutoff), STAGE_TIMEOUT)
     bulk["shooting_cache"] = {}
     if not bulk["logs"]:
         raise RuntimeError("NBA history unavailable")
     if not job["snapshot"]:
-        await tracking.identify(snapshot, season, bulk)
+        await asyncio.wait_for(tracking.identify(snapshot, season, bulk), STAGE_TIMEOUT)
         # Optional operator-reviewed pregame factors keyed by date and NBA ID.
         source = os.getenv("STIG_FACTORS")
         if source:
@@ -160,7 +182,7 @@ async def process(db, job):
         batch = []
         for item in players[start : start + 2]:
             await asyncio.sleep(0.25)
-            row = await project_one(item, season, cutoff, bulk)
+            row = await asyncio.wait_for(project_one(item, season, cutoff, bulk), STAGE_TIMEOUT)
             batch.append((day, start + len(batch), json.dumps(row, allow_nan=False)))
         with db:
             db.executemany("INSERT INTO shooting_rows VALUES(?,?,?)", batch)
@@ -170,8 +192,10 @@ async def process(db, job):
                        WHERE day=?""",
                 (start + len(batch), start + len(batch), day),
             )
+        logger.info("STIG checkpoint %s %s/%s", day, start + len(batch), len(players))
     with db:
         db.execute("UPDATE shooting_jobs SET state='completed',error=NULL WHERE day=?", (day,))
+    logger.info("STIG completed %s", day)
 
 
 async def step(db):
@@ -185,6 +209,7 @@ async def step(db):
     try:
         await process(db, job)
     except Exception as exc:
+        logger.exception("STIG job failed %s", job["day"])
         with db:
             db.execute(
                 """UPDATE shooting_jobs SET failures=failures+1,error=?,
@@ -196,20 +221,30 @@ async def step(db):
 
 
 async def worker():
-    import fcntl
-
+    logger.info("Starting STIG worker db=%s", path())
     while True:
         try:
+            import fcntl
+
             with open(path() + ".shooting.lock", "a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with closing(connect()) as db:
-                    while True:
-                        if not await step(db):
-                            await asyncio.sleep(2)
-        except BlockingIOError:
-            pass
-        except Exception as exc:
-            logger.error("Shooting worker unavailable (%s)", type(exc).__name__)
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    logger.info("STIG worker lock held, waiting")
+                else:
+                    with closing(connect()) as db:
+                        beat = asyncio.create_task(heartbeat(db))
+                        try:
+                            while True:
+                                if beat.done():
+                                    beat.result()
+                                if not await step(db):
+                                    await asyncio.sleep(2)
+                        finally:
+                            beat.cancel()
+                            await asyncio.gather(beat, return_exceptions=True)
+        except Exception:
+            logger.exception("STIG worker unavailable, retrying")
         await asyncio.sleep(5)
 
 

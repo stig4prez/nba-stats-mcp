@@ -3065,7 +3065,23 @@ async def stig_dashboard(request):
 
 
 async def async_main() -> None:
-    await mcp.run_stdio_async()
+    await serve("stdio")
+
+
+async def serve(transport):
+    from .shooting_jobs import worker
+
+    task = asyncio.create_task(worker(), name="stig-shooting")
+    try:
+        run = {
+            "stdio": mcp.run_stdio_async,
+            "sse": mcp.run_sse_async,
+            "streamable-http": mcp.run_streamable_http_async,
+        }[transport]
+        await run()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def main() -> None:
@@ -3077,7 +3093,7 @@ def main() -> None:
     args = parser.parse_args()
     mcp.settings.host = args.host
     mcp.settings.port = args.port
-    mcp.run(transport=args.transport)
+    asyncio.run(serve(args.transport))
 
 
 if __name__ == "__main__":
