@@ -35,17 +35,62 @@ def normalize(name):
     return "".join(c for c in text if c.isalnum())
 
 
-def identities(data):
-    """Keep only unambiguous player names from /v4/odds, across all markets."""
+def _unique(pairs):
     names = defaultdict(dict)
-    for book in data["bookmakerOdds"].values():
-        for market in book["markets"].values():
-            for outcome in market["outcomes"].values():
-                for pid, player in outcome["players"].items():
-                    name = player.get("playerName")
-                    if pid != "0" and isinstance(name, str) and normalize(name):
-                        names[pid][normalize(name)] = name.strip()
+    for pid, name in pairs:
+        if (
+            isinstance(pid, (str, int))
+            and str(pid).isdecimal()
+            and int(pid) > 0
+            and isinstance(name, str)
+            and normalize(name)
+        ):
+            names[str(pid)][normalize(name)] = name.strip()
     return {pid: next(iter(values.values())) for pid, values in names.items() if len(values) == 1}
+
+
+def directory(data):
+    """Accept explicit player IDs only. Never infer IDs from list positions or teams."""
+    if isinstance(data, dict) and "players" in data:
+        data = data["players"]
+    if isinstance(data, list):
+        items = ((None, p) for p in data)
+    elif isinstance(data, dict):
+        items = data.items()
+    else:
+        raise ValueError
+    pairs = []
+    for pid, player in items:
+        if isinstance(player, dict):
+            explicit = player.get("playerId")
+            if explicit is not None:
+                if pid is not None and str(pid) != str(explicit):
+                    continue
+                pid = explicit
+            player = player.get("playerName") or player.get("name")
+        pairs.append((pid, player))
+    result = _unique(pairs)
+    if data and not result:
+        raise ValueError
+    return result
+
+
+def _values(obj, field):
+    value = obj.get(field) if isinstance(obj, dict) else None
+    return value.values() if isinstance(value, dict) else ()
+
+
+def identities(data):
+    """One empty or suspended market must not discard the other books' names."""
+    return _unique(
+        (pid, player.get("playerName"))
+        for book in _values(data, "bookmakerOdds")
+        for market in _values(book, "markets")
+        for outcome in _values(market, "outcomes")
+        if isinstance(outcome, dict) and isinstance(outcome.get("players"), dict)
+        for pid, player in outcome["players"].items()
+        if isinstance(player, dict)
+    )
 
 
 def _team(team):

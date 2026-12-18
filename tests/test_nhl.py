@@ -58,6 +58,7 @@ def api(monkeypatch):
             GAME,
         ],
         "fixture": GAME,
+        "players": {},
         "odds": {"fixtureId": "id123", "bookmakerOdds": {}},
         "markets": [
             MARKET,
@@ -109,7 +110,7 @@ async def test_diagnostic(api):
     assert coverage["fanatics"]["marketIds"] == ["152401"]
     assert coverage["fanatics"]["observationCount"] == 0
     assert not coverage["draftkings"]["returned"]
-    assert api.call_count == 4
+    assert api.call_count == 5
     assert api.call_args_list[0].args[1] == {
         **nhl.LEAGUE,
         "from": "2026-04-01T00:00:00Z",
@@ -148,16 +149,16 @@ def test_cache_and_cooldown(api, monkeypatch):
     monkeypatch.setattr(nhl, "time", clock)
     nhl.historical("secret", "id123", None)
     nhl.historical("secret", "id123", list(reversed(nhl.BOOKS)))
-    assert api.call_count == 4
+    assert api.call_count == 5
     clock.sleep.assert_not_called()
     nhl.historical("secret", "id123", ["fanatics"])
     clock.sleep.assert_called_once_with(5)
     clock.monotonic.return_value = 20
     nhl.historical("different", "id123", None)
-    assert api.call_count == 9
+    assert api.call_count == 11
     clock.monotonic.return_value = 300000
     nhl.historical("secret", "id123", None)
-    assert api.call_count == 13
+    assert api.call_count == 16
 
 
 @pytest.mark.asyncio

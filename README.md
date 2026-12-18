@@ -407,9 +407,22 @@ the five-second cooldown. Allow a long MCP request timeout. Player and settlemen
 can consume API quota. Rate limits and authorization errors can end the batch early.
 Check `gamesProcessed`, `gamesWithSamples`, per-game errors and `excluded` before using the summary.
 
-Historical observations retain the original OddsPapi ID. The server reads `playerName`
-from [OddsPapi odds](https://oddspapi.io/docs/get-odds) at verbosity 3 and caches
-identities by credential and ID for three days. It matches the scheduled UTC time and
+Historical observations retain the original OddsPapi ID. The server requests
+`GET /v4/players` with `sportId=15` and `language=en`. OddsPapi lists this endpoint in
+its [quota](https://oddspapi.io/docs/requests-and-quota) and
+[rate limit](https://oddspapi.io/docs/errors) tables. A directory lookup costs one request.
+For missing IDs, the fallback reads `playerName` from [fixture odds](https://oddspapi.io/docs/get-odds)
+at verbosity 3. The server caches identities by credential and ID for three days.
+
+Inspect `games[].identityLookup` in study results or `identityLookup` in historical responses.
+Requested, resolved and unresolved counts refer to distinct player IDs. `matchedObservations`
+counts prices matched to NHL skaters before settlement checks. Each attempt reports the
+endpoint, cache use, HTTP status when received, and a sanitized reason on failure.
+A null HTTP status means a cache hit or a failure before response headers arrived.
+`studyCacheHit` indicates a replay of the original study diagnostics. A successful HTTP
+response with missing IDs does not establish a player match.
+
+The server matches the scheduled UTC time and
 both teams against NHL scores, then joins [gamecenter roster names](https://api-web.nhle.com/v1/gamecenter/2026020496/play-by-play)
 and [box scores](https://api-web.nhle.com/v1/gamecenter/2026020496/boxscore)
 by NHL player and team ID. Names must match uniquely after case, accent and punctuation
