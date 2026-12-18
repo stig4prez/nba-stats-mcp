@@ -356,12 +356,39 @@ def dashboard_data(day):
             return json.loads(row[0])
 
 
-def progress(day):
+def _dashboard_model(model):
+    """Return display fields only, excluding raw feeds, errors and internal inputs."""
+    adjustments = model.get("adjustments", {})
+    style = adjustments.get("style_efficiency") or {}
+    display = {
+        key: model.get(key) for key in ("zones", "distance", "recent_distance", "style")
+    }
+    display["factors"] = {
+        k: v for k, v in model.get("factors", {}).items() if k.endswith("_multiplier")
+    }
+    extra = {}
+    if style:
+        extra["style_efficiency"] = {
+            "weight": style.get("weight"),
+            **{
+                kind: {k: style[kind].get(k) for k in ("FG3A", "FG3M")}
+                for kind in ("catch", "pullup") if style.get(kind)
+            },
+        }
+    for key, field in (("opponent_zone_efficiency", "deltas"), ("absence_proxy", "games")):
+        if adjustments.get(key):
+            extra[key] = {field: adjustments[key].get(field)}
+    display["adjustments"] = extra
+    return display
+
+
+def progress(day, details=False):
     status = control(day)
     if status["state"] != "unknown":
         with closing(connect()) as db:
             status["players"] = [
                 {k: v for k, v in r.items() if k != "model"}
+                | ({"model": _dashboard_model(r["model"])} if details and r.get("model") else {})
                 | {
                     "source": r.get("source") or r.get("model", {}).get("source") or "Unavailable",
                     "reason": r.get("model", {}).get("reason"),

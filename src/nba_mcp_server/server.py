@@ -3062,7 +3062,8 @@ async def get_stig_3pt_results(day: str, offset: int = 0, archived_run: int | No
 async def shooting_progress(request):
     from starlette.responses import JSONResponse
     from .shooting_jobs import progress
-    return JSONResponse(await asyncio.to_thread(progress, request.path_params["day"]),
+    return JSONResponse(await asyncio.to_thread(progress, request.path_params["day"],
+                                                details=request.query_params.get("details") == "1"),
                         headers={"Cache-Control": "no-store"})
 
 

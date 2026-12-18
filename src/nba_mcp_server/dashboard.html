@@ -1,176 +1,1088 @@
-<!doctype html><html lang=en><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1">
-<title>STIG · Full slate</title>
-<style>
-body{margin:0;background:#091322;color:#edf5ff;font:16px system-ui;font-variant-numeric:tabular-nums}
-main{max-width:1240px;margin:auto;padding:4vw}b,summary{color:#65e4cc}h1{font-size:clamp(28px,5vw,54px);margin:8px 0}
-p,small,th{color:#abbbd1}select,input,button{font:inherit;background:#192a42;color:inherit;border:1px solid #40516b;border-radius:8px;padding:9px;margin:4px}
-button,summary,select{cursor:pointer}button[aria-pressed=true]{color:#77f5cd;border-color:#46bcaf}
-section{background:#101f34;padding:16px;margin:18px 0;border-radius:14px;overflow:auto}
-table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
-td,th{padding:9px;border-bottom:1px solid #24344b}td:first-child,th:first-child{text-align:left}
-tr:hover{background:#1f3350}h2{margin:4px}small{display:block;margin:8px 0}
-</style><main><b>STIG / NBA</b><h1>Full slate</h1><p id=meta></p><section hidden id=shooting></section>
-<select id=game aria-label="Game"><option value="">All games</option></select>
-<select id=team aria-label="Team"></select><select id=player aria-label="Player"></select>
-<input id=search placeholder="Find a player" aria-label="Search">
-<p><select id=sort aria-label="Category"><option>REB</option><option>AST</option><option>3PT</option><option>MIN</option></select>
-<label>At least <input id=line type=number min=1 max=40 value=5 style="width:4em"></label>
-<button id=reset>Reset rotations</button></p>
-<details><summary>Sources, assumptions and odds</summary>
-<p id=notes></p>
-<p>Uncertain players start IN. Toggle to switch scenario and clear that team's manual minutes. Editing minutes redistributes the balance among teammates. The original engines supply baseline means. Changed minutes scale those means proportionally. Made threes use STIG simulation tails for unchanged minutes through 7+. Other lines use an illustrative Poisson approximation. Odds are decimal, before margin. These probabilities are uncalibrated. Dashes indicate missing data or unavailable lines.</p>
-<p>Click a player's name for NBA identity, opportunity totals, shot zones, defender splits and fallback reasons. An asterisk marks a fallback in any category. MC means simulation and Pois means Poisson. The selected category determines the source column and leaderboard.</p></details>
-<section><h2 id=title></h2><div id=leaders></div></section>
-<div id=board></div></main><script>
-const data=__DATA__, $=id=>document.getElementById(id), out=new Set(), edits=new Map();
-function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
-async function refreshShooting(){
- const panel=$('shooting');
- try{
-  const response=await fetch('/stig/'+data.date+'/shooting',{cache:'no-store'});
-  if(!response.ok)throw Error();
-  const job=await response.json();
-  if(job.state==='unknown')return;
-  panel.hidden=false;
-  panel.replaceChildren();
-  add(panel,'h2','STIG-3PT · '+job.state+' · '+job.done+' / '+(job.total||'…'));
-  add(panel,'small','Pregame rotation · uncalibrated simulations · independent of minute edits');
-  const table=add(panel,'table',''),head=add(table,'tr','');
-  const keys=Array.from({length:7},(_,i)=>(i+1)+'+');
-  for(const label of ['Player','Team','Status','MIN','3PA','3PM',...keys,'Volume source','Verified inputs','Gaps / reason'])add(head,'th',label);
-  for(const p of job.players){
-   const row=add(table,'tr','');
-   for(const v of [p.player,p.team,p.status,p.minutes,p.attempts?.toFixed(2),p.makes?.toFixed(2),
-      ...keys.map(k=>p.probabilities?(100*p.probabilities[k]).toFixed(1)+'%':'—'),
-      p.source,p.inputs?.join(', '),p.missing||[...p.gaps,p.reason].filter(Boolean).join(' · ')])add(row,'td',v??'—');
-  }
-  if(job.state==='completed')return;
- }catch{panel.hidden=false;panel.textContent='STIG-3PT progress unavailable. Retrying…'}
- setTimeout(refreshShooting,10000);
-}
-if(location.protocol.startsWith('http'))refreshShooting();
-const teams=data.games.flat();
-$('meta').textContent=data.date+' · '+data.games.length+' games · '+teams.reduce((n,t)=>n+t.players.length,0)+' players · '+data.source;
-$('notes').textContent='NBA cutoff '+(data.cutoff||'unavailable')+' · '+data.boxes+' ESPN games for rotations and opponent factors · '+(data.generated||'Legacy snapshot')+'. '+(data.injuryReport||'ESPN roster statuses.');
-data.games.forEach((pair,i)=>$('game').add(new Option(pair.map(t=>t.team).join(' @ '),i)));
-function options(id,items,label){
- const el=$(id);el.replaceChildren(new Option(label,''));
- for(const [name,value] of items)el.add(new Option(name,value));
-}
-function gameTeams(){return $('game').value===''?teams:data.games[+$('game').value]}
-function selected(){return gameTeams().filter(t=>!$('team').value||$('team').value===t.team)}
-function players(){options('player',selected().flatMap(t=>t.players.map(p=>[p.name,p.id])).sort(),'All players')}
-function games(){options('team',gameTeams().map(t=>[t.team,t.team]).sort(),'All teams');players()}
-function status(t,p){return t.questionable.includes(p.id)?!out.has(p.id):!['out','suspended','out for season'].includes(p.status.toLowerCase())}
-function rotation(t){
- const scenario=t.scenarios.find(x=>t.questionable.every(id=>out.has(id)===x.out.includes(id)));
- const mins=new Map(scenario?scenario.rows.map(r=>[r.id,r.MIN]):t.players.map(p=>[p.id,0]));
- let free=t.players.filter(p=>status(t,p)&&!edits.has(p.id)&&p.weight>0);
- let remaining=240;
- for(const p of t.players)if(edits.has(p.id)){mins.set(p.id,edits.get(p.id));remaining-=edits.get(p.id)}
- if(remaining<0||remaining>48*free.length)return null;
- if(scenario&&!t.players.some(p=>edits.has(p.id)))return mins;
- while(free.length){
-  const scale=remaining/free.reduce((s,p)=>s+p.weight,0);
-  const cap=free.filter(p=>p.weight*scale>=48);
-  if(cap.length){for(const p of cap){mins.set(p.id,48);remaining-=48}free=free.filter(p=>!cap.includes(p));continue}
-  for(const p of free){const m=Math.floor(scale*p.weight);mins.set(p.id,m);remaining-=m}
-  const frac=p=>scale*p.weight-mins.get(p.id);
-  for(const p of free.sort((a,b)=>frac(b)-frac(a)).slice(0,remaining))mins.set(p.id,mins.get(p.id)+1);
-  break;
- }
- return mins;
-}
-function tail(mean,k){
- let term=Math.exp(-mean),sum=term;
- for(let i=1;i<k;i++){term*=mean/i;sum+=term}
- return Math.max(0,1-sum)
-}
-function inspectPlayer(p){
- const m=p.model||{},three=m['3PT'];
- const lines=['ESPN '+p.id+' · NBA '+(p.nba_id||'unverified')+' · '+(p.verified_by||'No verified match'),p.injury_source||'ESPN'];
- for(const [stat,label] of [['REB','Rebound chances'],['AST','Potential assists'],['3PT','3PA']]){
-  const r=m[stat];
-  lines.push(label+' · '+(r?r.season+' season / '+r.recent+' recent':(m.missing?.[stat]||'Missing')));
- }
- if(three){
-  if(three.reason)lines.push('Fallback · '+three.reason);
-  lines.push('Zones and distance · attempts / makes');
-  for(const [label,group] of [['Zones',three.zones],['Season distance',three.distance],['Recent distance',three.recent_distance]]){
-   lines.push(label+' · '+(Object.entries(group||{}).map(([k,v])=>k+' '+v.join('/')).join(' · ')||'Missing'));
-  }
-  lines.push('Missing adjustments · '+(three.missing_adjustments.join(', ')||'None'));
- }
- return lines.join('\n')
-}
-function draw(){
- const stat=$('sort').value,k=Math.max(1,Math.min(40,Math.round(+$('line').value||1))),rank=[];
- $('line').disabled=stat==='MIN';
- $('board').replaceChildren();
- for(const t of selected()){
-  const mins=rotation(t),base=t.scenarios[0].rows;
-  const rows=t.players.flatMap((p,i)=>{
-   if(($('player').value&&$('player').value!==p.id)||!p.name.toLowerCase().includes($('search').value.toLowerCase()))return [];
-   const minutes=mins.get(p.id),model=p.model||{};
-   function value(s){
-    if(s==='MIN')return minutes;
-    if(model[s])return model[s].mean*minutes/model.minutes;
-    const r=base[i];
-    return r[s]==null?null:r.MIN?r[s]*minutes/r.MIN:minutes?null:0
-   }
-   const avg=value(stat),sim=stat==='3PT'&&minutes===model.minutes&&k<=7&&model[stat];
-   const prob=avg==null||stat==='MIN'||!minutes?null:sim?sim.prob[k+'+']:tail(avg,k);
-   const source=stat==='MIN'?'Rotation':model[stat]?.source||p.fallback?.[stat]||'Legacy box fallback';
-   const row={p,minutes,value,avg,prob,source,sim,team:t.team};
-   if(minutes&&avg!=null)rank.push(row);
-   return [row];
-  });
-  if(!rows.length)continue;
-  const pair=data.games.find(g=>g.includes(t)),j=pair.indexOf(t),box=add($('board'),'section','');
-  add(box,'h2',t.team+(j?' vs ':' @ ')+pair[1-j].team+' · '+[...mins.values()].reduce((a,b)=>a+b,0)+' min');
-  add(box,'small','Opponent adjustment · '+Object.entries(t.matchup).map(([s,f])=>s+' ×'+f.toFixed(2)).join(' / '));
-  for(const id of t.questionable){
-   const btn=add(box,'button',t.players.find(p=>p.id===id).name+(out.has(id)?' · OUT':' · IN'));
-   btn.setAttribute('aria-pressed',!out.has(id));btn.onclick=()=>{t.players.forEach(p=>edits.delete(p.id));if(out.has(id))out.delete(id);else out.add(id);draw()};
-  }
-  const table=add(box,'table',''),head=add(table,'tr','');
-  ['Player','Report','GP','MIN','REB','AST','3PA','3PT',stat+' source',stat==='MIN'?'—':k+'+','Fair odds'].forEach(s=>add(head,'th',s));
-  for(const {p,minutes,value,prob,source,sim} of rows.sort((a,b)=>(b.avg??-1)-(a.avg??-1))){
-   const tr=add(table,'tr',''),details=add(add(tr,'td',''),'details','');
-   add(details,'summary',p.name);
-   const info=add(details,'small',inspectPlayer(p));info.style.cssText='white-space:pre-wrap;width:300px';
-   add(tr,'td',p.status);add(tr,'td',p.games);
-   const input=add(add(tr,'td',''),'input','');
-   Object.assign(input,{type:'number',min:0,max:48,value:minutes,disabled:!status(t,p)});
-   input.setAttribute('aria-label',p.name+' minutes');input.style.width='4em';
-   if(edits.has(p.id))input.style.borderColor='#65e4cc';
-   input.onchange=()=>{
-    const before=edits.get(p.id);
-    if(input.value==='')edits.delete(p.id);else if(input.checkValidity())edits.set(p.id,+input.value);else{input.reportValidity();input.value=minutes;return}
-    if(!rotation(t)){if(before===undefined)edits.delete(p.id);else edits.set(p.id,before);alert('Release another minute edit to keep 240 minutes.')}
-    draw()
-   };
-   const attempts=p.model?.['3PT']?.attempts;
-   for(const category of ['REB','AST','3PA','3PT']){
-    const v=category==='3PA'?(attempts==null?null:attempts*minutes/p.model.minutes):value(category);
-    const model=p.model?.[category==='3PA'?'3PT':category];
-    const cell=add(tr,'td',v==null?'—':v.toFixed(2)+(model?.source==='STIG tracking'?'':'*'));
-    cell.title=model?.source||p.fallback?.[category]||'Missing';
-   }
-   const tag=add(tr,'td',source);if(source.includes('fallback')||source==='Missing')tag.style.color='#ffd08c';
-   add(tr,'td',prob==null?'—':(100*prob).toFixed(1)+'% '+(sim?'MC':'Pois'));
-   add(tr,'td',prob>0?(1/prob).toFixed(2):'—');
-  }
- }
- $('title').textContent=stat+' leaders · filtered slate';
- $('leaders').replaceChildren();
- for(const [i,r] of rank.sort((a,b)=>b.avg-a.avg).slice(0,10).entries())add($('leaders'),'small',(i+1)+'. '+r.p.name+' · '+r.team+' · '+r.avg.toFixed(2)+' · '+r.source);
- if(!$('board').children.length)$('board').textContent='No matching players';
-}
-$('game').oninput=()=>{games();draw()};$('team').oninput=()=>{players();draw()};
-$('sort').oninput=()=>{$('line').value=({REB:5,AST:4,'3PT':2,MIN:1})[$('sort').value];draw()};
-for(const id of ['player','search','line'])$(id).oninput=draw;
-$('reset').onclick=()=>{edits.clear();out.clear();draw()};
-games();draw()
-</script></html>
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>STIG-3PT · NBA</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(ellipse at 80% 0, #0c2937, transparent 600px), #07111f;
+      color: #eff6ff;
+      font: 14px system-ui;
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      max-width: 1320px;
+      margin: auto;
+      padding: 26px 4vw 80px;
+    }
+    header,
+    .bar,
+    .identity {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header {
+      border-bottom: 1px solid #23384c;
+      padding-bottom: 18px;
+    }
+    b,
+    summary,
+    em {
+      color: #50e4c5;
+      font-style: normal;
+    }
+    h1 {
+      font-size: 32px;
+      letter-spacing: -1.6px;
+      margin: 0;
+      font-style: italic;
+    }
+    h2 {
+      font-size: 19px;
+      margin: 0;
+    }
+    p,
+    small,
+    th,
+    label {
+      color: #a5bbce;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    small {
+      display: block;
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    select,
+    input,
+    button {
+      font: inherit;
+      background: #101f32;
+      color: #eff6ff;
+      border: 1px solid #30465d;
+      border-radius: 8px;
+      padding: 10px;
+      min-height: 42px;
+      max-width: 100%;
+    }
+    button,
+    summary,
+    select {
+      cursor: pointer;
+    }
+    button[aria-pressed="true"],
+    button:hover,
+    select:focus,
+    input:focus {
+      color: #62f3d5;
+      border-color: #50e4c5;
+    }
+    header select {
+      background: #50e4c5;
+      color: #062529;
+      font-weight: 750;
+      min-width: 215px;
+    }
+    header select:focus {
+      color: #062529;
+    }
+    section,
+    article,
+    .panel {
+      background: #0e1c2e;
+      border: 1px solid #20354a;
+      padding: 16px;
+      margin: 12px 0;
+      border-radius: 12px;
+      overflow: auto;
+    }
+    .filters,
+    .grid,
+    .podium,
+    .more {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .filters {
+      grid-template-columns: 1fr 1.45fr 1.3fr 1fr auto;
+      margin: 22px 0;
+    }
+    .filters > * {
+      min-width: 0;
+      width: 100%;
+    }
+    .bar {
+      margin: 24px 0 14px;
+    }
+    .podium article {
+      margin: 0;
+      background: linear-gradient(115deg, #132941, #0d1c30);
+      position: relative;
+    }
+    .podium article:first-child {
+      background: linear-gradient(110deg, #103d41, #102436);
+      border-color: #26766e;
+    }
+    .podium strong {
+      display: block;
+      font-size: 18px;
+      margin: 10px 0 4px;
+    }
+    .podium b {
+      font-size: 25px;
+      float: right;
+    }
+    .podium em,
+    label,
+    .tag {
+      font-size: 11px;
+      font-weight: 750;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+    }
+    .card {
+      background: #0e1c2e;
+      border: 1px solid #20354a;
+      border-radius: 12px;
+      padding: 0;
+      margin: 8px 0;
+      overflow: hidden;
+    }
+    .card > summary {
+      display: grid;
+      grid-template-columns: minmax(240px, 1.35fr) 1fr 3fr;
+      align-items: center;
+      color: inherit;
+      gap: 16px;
+      padding: 15px;
+    }
+    .card > summary:hover,
+    .card[open] {
+      background: #13263c;
+    }
+    .identity {
+      justify-content: flex-start;
+      flex-wrap: nowrap;
+    }
+    .identity:before {
+      content: "›";
+      font-size: 21px;
+      color: #50e4c5;
+    }
+    [open] > .identity:before,
+    .card[open] .identity:before {
+      transform: rotate(90deg);
+    }
+    .tag {
+      display: inline-block;
+      color: #50e4c5;
+    }
+    .Fallback {
+      color: #ffc47e;
+    }
+    .Partial {
+      color: #9abfff;
+    }
+    .Unavailable {
+      color: #aaa;
+    }
+    .grid {
+      text-align: center;
+      gap: 5px;
+    }
+    .lines {
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+    }
+    .lines span {
+      background: #0a1626;
+      border-radius: 6px;
+      padding: 5px 0;
+      font-size: 13px;
+    }
+    .lines span.active {
+      background: #124144;
+      color: #68f7d6;
+    }
+    .more {
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      padding: 16px;
+      border-top: 1px solid #30465d;
+      overflow-wrap: anywhere;
+    }
+    .more small {
+      margin-top: 6px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: right;
+      white-space: nowrap;
+    }
+    td,
+    th {
+      padding: 9px;
+      border-bottom: 1px solid #24344b;
+    }
+    td:first-child,
+    th:first-child {
+      text-align: left;
+    }
+    tr:hover {
+      background: #1f3350;
+    }
+    summary {
+      font-weight: 650;
+    }
+    @media (max-width: 1000px) {
+      .card > summary {
+        grid-template-columns: 1fr 1fr;
+      }
+      .lines {
+        grid-column: 1/-1;
+      }
+      .filters {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+    @media (max-width: 670px) {
+      main {
+        padding: 16px 12px;
+      }
+      header select,
+      .filters input {
+        grid-column: 1/-1;
+        width: 100%;
+      }
+      .podium,
+      .card > summary {
+        grid-template-columns: 1fr;
+      }
+      .podium article {
+        padding: 12px;
+      }
+      .podium strong {
+        display: inline;
+        font-size: 15px;
+        margin-left: 8px;
+      }
+      .podium b {
+        font-size: 18px;
+      }
+      .card > summary {
+        padding: 12px 8px;
+        gap: 10px;
+      }
+      .lines {
+        gap: 2px;
+      }
+      .lines span,
+      .lines small {
+        font-size: clamp(9px, 2.8vw, 12px);
+      }
+      .panel {
+        padding: 12px;
+      }
+      .filters button {
+        grid-column: 1/-1;
+      }
+      select,
+      input {
+        font-size: 16px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <h1>STIG<em>-3PT</em></h1>
+        <small id="meta"></small>
+      </div>
+      <select id="game" aria-label="Game">
+        <option value="">All games</option>
+      </select>
+    </header>
+    <div class="filters">
+      <input
+        type="search"
+        id="search"
+        placeholder="Search players"
+        aria-label="Search"
+      />
+      <select id="player" aria-label="Player"></select
+      ><select id="team" aria-label="Team"></select>
+      <select id="role" aria-label="Projected role">
+        <option value="">All roles</option>
+        <option>Starter</option>
+        <option>Reserve</option>
+      </select>
+      <button id="clear">Clear filters</button>
+    </div>
+    <div class="bar">
+      <h2 id="scope">Slate leaders</h2>
+      <select id="metric" aria-label="Sort projections">
+        <option value="makes">Projected 3PM</option>
+        <option value="attempts">Projected 3PA</option>
+        <option value="minutes">Minutes</option>
+      </select>
+    </div>
+    <div class="podium" id="podium"></div>
+    <details class="panel">
+      <summary>Slate top 10 · 2+ to 5+ threes</summary>
+      <div class="more" id="top"></div>
+    </details>
+    <div class="bar">
+      <h2 id="count">Saved simulations</h2>
+      <label
+        ><input style="min-height: auto" type="checkbox" id="mkb" /> Compare
+        MKB</label
+      >
+    </div>
+    <small id="progress" role="status">Loading saved results…</small>
+    <small
+      >American fair odds under each probability · Uncalibrated · Projected
+      starters are the top five by saved minutes per team.</small
+    >
+    <small
+      >Tracking uses matched distance and style. Partial uses matched distance
+      without verified style. Fallback uses box volume.</small
+    >
+    <small id="notice" hidden
+      >MKB comparisons require supplied prices. Dashes indicate missing
+      prices.</small
+    >
+    <div id="shooting"></div>
+    <details class="panel" id="legacy">
+      <summary>Rotation scenarios · Legacy rebounds &amp; assists</summary>
+      <p>
+        Estimates only. Changes stay in this section. Game, team, player and
+        search filters apply here. Role filters apply only to saved simulations.
+      </p>
+      <p>
+        <select id="sort" aria-label="Category">
+          <option>REB</option>
+          <option>AST</option>
+          <option>3PT</option>
+          <option>MIN</option>
+        </select>
+        <label
+          >At least
+          <input
+            id="line"
+            type="number"
+            min="1"
+            max="40"
+            value="5"
+            style="width: 4em"
+        /></label>
+        <button id="reset">Reset rotations</button>
+      </p>
+      <details>
+        <summary>Sources, assumptions and odds</summary>
+        <p id="notes"></p>
+        <p>
+          Uncertain players start IN. Toggle to switch scenario and clear that
+          team's manual minutes. Editing minutes redistributes the balance among
+          teammates. The original engines supply baseline means. Changed minutes
+          scale those means proportionally. Made threes use STIG simulation
+          tails for unchanged minutes through 7+. Other lines use an
+          illustrative Poisson approximation. Odds are decimal, before margin.
+          These probabilities are uncalibrated. Dashes indicate missing data or
+          unavailable lines.
+        </p>
+        <p>
+          Click a player's name for NBA identity, opportunity totals, shot
+          zones, defender splits and fallback reasons. An asterisk marks a
+          fallback in any category. MC means simulation and Pois means Poisson.
+          The selected category determines the source column and leaderboard.
+        </p>
+      </details>
+      <section>
+        <h2 id="title"></h2>
+        <div id="leaders"></div>
+      </section>
+      <div id="board"></div>
+    </details>
+  </main>
+  <script>
+    const data = __DATA__,
+      $ = (id) => document.getElementById(id),
+      out = new Set(),
+      edits = new Map();
+    function add(parent, tag, text) {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      parent.append(el);
+      return el;
+    }
+    const lines = Array.from({ length: 7 }, (_, i) => i + 1 + "+");
+    for (const line of lines)
+      $("metric").add(new Option(line + " probability", line));
+    let saved = [];
+    function percent(v) {
+      return v == null
+        ? "—"
+        : v > 0 && v < 0.001
+          ? "<0.1%"
+          : (100 * v).toFixed(1) + "%";
+    }
+    function american(v) {
+      if (!(v > 0 && v < 1)) return "—";
+      return v > 0.5
+        ? "-" + Math.round((100 * v) / (1 - v))
+        : "+" + Math.round((100 * (1 - v)) / v);
+    }
+    function metric(p, key) {
+      return lines.includes(key) ? p.probabilities?.[key] : p[key];
+    }
+    function display(p, key) {
+      const v = metric(p, key);
+      return lines.includes(key)
+        ? percent(v)
+        : v == null
+          ? "—"
+          : v.toFixed(key === "minutes" ? 0 : 2);
+    }
+    function ranked(rows, key) {
+      return [...rows].sort(
+        (a, b) => (metric(b, key) ?? -1) - (metric(a, key) ?? -1),
+      );
+    }
+    function loadRows(rows) {
+      saved = rows;
+      for (const t of teams) {
+        const roster = ranked(
+          rows.filter((p) => p.team === t.team),
+          "minutes",
+        );
+        roster.forEach(
+          (p, i) => (p.role = i < 5 && p.minutes > 0 ? "Starter" : "Reserve"),
+        );
+      }
+      const choice = $("player").value;
+      players();
+      $("player").value = choice;
+      $("top").replaceChildren();
+      for (const line of lines.slice(1, 5)) {
+        const group = add($("top"), "div", "");
+        add(group, "b", line + " threes");
+        ranked(
+          rows.filter((p) => metric(p, line) != null),
+          line,
+        )
+          .slice(0, 10)
+          .forEach((p, i) => {
+            const item = add(
+              group,
+              "small",
+              i + 1 + ". " + p.player + " · " + p.team + " ",
+            );
+            add(item, "b", display(p, line));
+          });
+      }
+      renderSaved();
+    }
+    async function refreshShooting() {
+      try {
+        const response = await fetch(
+          "/stig/" + data.date + "/shooting?details=1",
+          { cache: "no-store" },
+        );
+        if (!response.ok) throw Error();
+        const job = await response.json();
+        if (job.state === "unknown") {
+          $("progress").textContent = "No saved shooting job for this date.";
+          return;
+        }
+        loadRows(job.players);
+        $("progress").textContent =
+          "Original simulations · " +
+          job.state +
+          " · " +
+          job.done +
+          " / " +
+          (job.total || "…") +
+          " records";
+        if (job.state === "completed") return;
+      } catch (error) {
+        console.error(error);
+        $("progress").textContent = "Saved results unavailable. Retrying…";
+      }
+      setTimeout(refreshShooting, 10000);
+    }
+    function breakdown(card, p) {
+      const box = add(card, "div", "");
+      box.className = "more";
+      const m = p.model || {},
+        a = m.adjustments || {},
+        style = a.style_efficiency;
+      function group(title, items) {
+        const block = add(box, "div", "");
+        add(block, "b", title);
+        for (const item of items.length ? items : ["Unavailable"])
+          add(block, "small", item);
+      }
+      const splits = (obj) =>
+        Object.entries(obj || {}).map(
+          ([label, pair]) => label + " · " + pair.join(" / "),
+        );
+      group("Defender distance · 3PA / 3PM", [
+        ...splits(m.distance),
+        ...splits(m.recent_distance).map((s) => "Recent · " + s),
+      ]);
+      group(
+        "Shooting style · 3PA / 3PM",
+        [
+          ["Catch & shoot", style?.catch],
+          ["Pull-up", style?.pullup],
+        ].map(
+          ([name, s]) =>
+            name + " · " + (s ? s.FG3A + " / " + s.FG3M : "Unavailable"),
+        ),
+      );
+      group("Shot location · 3PA / 3PM", splits(m.zones));
+      group(
+        "Adjustments",
+        [
+          ...Object.entries(m.factors || {})
+            .filter(([k]) => k.endsWith("_multiplier"))
+            .map(
+              ([k, v]) =>
+                k.replace("_multiplier", "") + " × " + Number(v).toFixed(3),
+            ),
+          ...Object.entries(a.opponent_zone_efficiency?.deltas || {}).map(
+            ([k, v]) =>
+              k + " opponent Δ " + (100 * v).toFixed(2) + " pp (provisional)",
+          ),
+          style && "Style weight " + percent(style.weight),
+          a.absence_proxy &&
+            "Absence proxy · " + a.absence_proxy.games + " games",
+        ].filter(Boolean),
+      );
+      group(
+        p.source,
+        [
+          p.status,
+          p.missing,
+          p.reason,
+          p.inputs?.join(" · "),
+          p.gaps?.length
+            ? "Gaps · " + p.gaps.join(", ").replaceAll("_", " ")
+            : null,
+        ].filter(Boolean),
+      );
+    }
+    function playerCard(p, key) {
+      const card = add($("shooting"), "details", "");
+      card.className = "card";
+      card.dataset.id = p.id;
+      const head = add(card, "summary", ""),
+        id = add(head, "div", "");
+      id.className = "identity";
+      const name = add(id, "div", p.player);
+      const type =
+        p.source === "STIG tracking"
+          ? p.model?.style
+            ? "Tracking"
+            : "Partial"
+          : p.probabilities
+            ? "Fallback"
+            : "Unavailable";
+      const info = add(name, "small", p.team + " · " + p.role + " · ");
+      add(info, "span", type).className = "tag " + type;
+      if (p.conditional_on_playing)
+        add(name, "small", p.status + " · if active");
+      const stats = add(head, "div", "");
+      stats.className = "grid";
+      for (const [field, label] of [
+        ["minutes", "MIN"],
+        ["attempts", "3PA"],
+        ["makes", "3PM"],
+      ]) {
+        const cell = add(stats, "span", "");
+        add(cell, "small", label);
+        add(cell, field === key ? "b" : "span", display(p, field));
+      }
+      const odds = add(head, "div", "");
+      odds.className = "grid lines";
+      for (const line of lines) {
+        const cell = add(odds, "span", "");
+        if (key === line) cell.className = "active";
+        add(cell, "small", line);
+        add(cell, "strong", display(p, line));
+        add(cell, "small", american(metric(p, line)));
+        if ($("mkb").checked)
+          add(cell, "small", "MKB " + (p.mkb?.[line] ?? "—"));
+      }
+      card.ontoggle = () => {
+        if (card.open && card.children.length === 1) breakdown(card, p);
+      };
+    }
+    function renderSaved() {
+      const key = $("metric").value,
+        allowed = new Set(selected().map((t) => t.team));
+      const rows = ranked(
+        saved.filter(
+          (p) =>
+            allowed.has(p.team) &&
+            (!$("player").value || $("player").value === String(p.id)) &&
+            (!$("role").value || p.role === $("role").value) &&
+            p.player
+              .toLowerCase()
+              .includes($("search").value.trim().toLowerCase()),
+        ),
+        key,
+      );
+      $("scope").textContent =
+        ($("team").value ||
+          ($("game").value === ""
+            ? "Slate"
+            : gameTeams()
+                .map((t) => t.team)
+                .join(" @ "))) + " leaders";
+      $("podium").replaceChildren();
+      rows
+        .filter((p) => metric(p, key) != null)
+        .slice(0, 3)
+        .forEach((p, i) => {
+          const tile = add($("podium"), "article", "");
+          add(tile, "b", display(p, key));
+          add(tile, "em", "0" + (i + 1) + " / " + p.team);
+          add(tile, "strong", p.player);
+          add(
+            tile,
+            "small",
+            display(p, "minutes") +
+              " MIN · " +
+              display(p, "attempts") +
+              " 3PA · " +
+              display(p, "makes") +
+              " 3PM",
+          );
+        });
+      $("count").textContent =
+        rows.length + (rows.length === 1 ? " saved player" : " saved players");
+      $("notice").hidden = !$("mkb").checked;
+      $("shooting").replaceChildren();
+      if (!rows.length && saved.length)
+        add($("shooting"), "p", "No matching players. Try clearing filters.");
+      for (const p of rows) playerCard(p, key);
+    }
+    const teams = data.games.flat();
+    $("meta").textContent =
+      data.date + " · " + data.games.length + " games · NBA";
+    $("notes").textContent =
+      "NBA cutoff " +
+      (data.cutoff || "unavailable") +
+      " · " +
+      data.boxes +
+      " ESPN games for rotations and opponent factors · " +
+      (data.generated || "Legacy snapshot") +
+      ". " +
+      (data.injuryReport || "ESPN roster statuses.");
+    data.games.forEach((pair, i) =>
+      $("game").add(new Option(pair.map((t) => t.team).join(" @ "), i)),
+    );
+    function options(id, items, label) {
+      const el = $(id);
+      el.replaceChildren(new Option(label, ""));
+      for (const [name, value] of items) el.add(new Option(name, value));
+    }
+    function gameTeams() {
+      return $("game").value === "" ? teams : data.games[+$("game").value];
+    }
+    function selected() {
+      return gameTeams().filter(
+        (t) => !$("team").value || $("team").value === t.team,
+      );
+    }
+    function players() {
+      options(
+        "player",
+        Array.from(
+          new Map(
+            selected().flatMap((t) => [
+              ...t.players.map((p) => [p.id, p.name]),
+              ...saved
+                .filter((p) => p.team === t.team)
+                .map((p) => [p.id, p.player]),
+            ]),
+          ).entries(),
+          ([id, name]) => [name, id],
+        ).sort(),
+        "All players",
+      );
+    }
+    function games() {
+      options(
+        "team",
+        gameTeams()
+          .map((t) => [t.team, t.team])
+          .sort(),
+        "All teams",
+      );
+      players();
+    }
+    function status(t, p) {
+      return t.questionable.includes(p.id)
+        ? !out.has(p.id)
+        : !["out", "suspended", "out for season"].includes(
+            p.status.toLowerCase(),
+          );
+    }
+    function rotation(t) {
+      const scenario = t.scenarios.find((x) =>
+        t.questionable.every((id) => out.has(id) === x.out.includes(id)),
+      );
+      const mins = new Map(
+        scenario
+          ? scenario.rows.map((r) => [r.id, r.MIN])
+          : t.players.map((p) => [p.id, 0]),
+      );
+      let free = t.players.filter(
+        (p) => status(t, p) && !edits.has(p.id) && p.weight > 0,
+      );
+      let remaining = 240;
+      for (const p of t.players)
+        if (edits.has(p.id)) {
+          mins.set(p.id, edits.get(p.id));
+          remaining -= edits.get(p.id);
+        }
+      if (remaining < 0 || remaining > 48 * free.length) return null;
+      if (scenario && !t.players.some((p) => edits.has(p.id))) return mins;
+      while (free.length) {
+        const scale = remaining / free.reduce((s, p) => s + p.weight, 0);
+        const cap = free.filter((p) => p.weight * scale >= 48);
+        if (cap.length) {
+          for (const p of cap) {
+            mins.set(p.id, 48);
+            remaining -= 48;
+          }
+          free = free.filter((p) => !cap.includes(p));
+          continue;
+        }
+        for (const p of free) {
+          const m = Math.floor(scale * p.weight);
+          mins.set(p.id, m);
+          remaining -= m;
+        }
+        const frac = (p) => scale * p.weight - mins.get(p.id);
+        for (const p of free
+          .sort((a, b) => frac(b) - frac(a))
+          .slice(0, remaining))
+          mins.set(p.id, mins.get(p.id) + 1);
+        break;
+      }
+      return mins;
+    }
+    function tail(mean, k) {
+      let term = Math.exp(-mean),
+        sum = term;
+      for (let i = 1; i < k; i++) {
+        term *= mean / i;
+        sum += term;
+      }
+      return Math.max(0, 1 - sum);
+    }
+    function inspectPlayer(p) {
+      const m = p.model || {},
+        three = m["3PT"];
+      const lines = [
+        "ESPN " +
+          p.id +
+          " · NBA " +
+          (p.nba_id || "unverified") +
+          " · " +
+          (p.verified_by || "No verified match"),
+        p.injury_source || "ESPN",
+      ];
+      for (const [stat, label] of [
+        ["REB", "Rebound chances"],
+        ["AST", "Potential assists"],
+        ["3PT", "3PA"],
+      ]) {
+        const r = m[stat];
+        lines.push(
+          label +
+            " · " +
+            (r
+              ? r.season + " season / " + r.recent + " recent"
+              : m.missing?.[stat] || "Missing"),
+        );
+      }
+      if (three) {
+        if (three.reason) lines.push("Fallback · " + three.reason);
+        lines.push("Zones and distance · attempts / makes");
+        for (const [label, group] of [
+          ["Zones", three.zones],
+          ["Season distance", three.distance],
+          ["Recent distance", three.recent_distance],
+        ]) {
+          lines.push(
+            label +
+              " · " +
+              (Object.entries(group || {})
+                .map(([k, v]) => k + " " + v.join("/"))
+                .join(" · ") || "Missing"),
+          );
+        }
+        lines.push(
+          "Missing adjustments · " +
+            (three.missing_adjustments.join(", ") || "None"),
+        );
+      }
+      return lines.join("\n");
+    }
+    function draw() {
+      renderSaved();
+      if (!$("legacy").open) return;
+      drawLegacy();
+    }
+    function drawLegacy() {
+      const stat = $("sort").value,
+        k = Math.max(1, Math.min(40, Math.round(+$("line").value || 1))),
+        rank = [];
+      $("line").disabled = stat === "MIN";
+      $("board").replaceChildren();
+      for (const t of selected()) {
+        const mins = rotation(t),
+          base = t.scenarios[0].rows;
+        const rows = t.players.flatMap((p, i) => {
+          if (
+            ($("player").value && $("player").value !== p.id) ||
+            !p.name.toLowerCase().includes($("search").value.toLowerCase())
+          )
+            return [];
+          const minutes = mins.get(p.id),
+            model = p.model || {};
+          function value(s) {
+            if (s === "MIN") return minutes;
+            if (model[s]) return (model[s].mean * minutes) / model.minutes;
+            const r = base[i];
+            return r[s] == null
+              ? null
+              : r.MIN
+                ? (r[s] * minutes) / r.MIN
+                : minutes
+                  ? null
+                  : 0;
+          }
+          const avg = value(stat),
+            sim =
+              stat === "3PT" &&
+              minutes === model.minutes &&
+              k <= 7 &&
+              model[stat];
+          const prob =
+            avg == null || stat === "MIN" || !minutes
+              ? null
+              : sim
+                ? sim.prob[k + "+"]
+                : tail(avg, k);
+          const source =
+            stat === "MIN"
+              ? "Rotation"
+              : model[stat]?.source ||
+                p.fallback?.[stat] ||
+                "Legacy box fallback";
+          const row = {
+            p,
+            minutes,
+            value,
+            avg,
+            prob,
+            source,
+            sim,
+            team: t.team,
+          };
+          if (minutes && avg != null) rank.push(row);
+          return [row];
+        });
+        if (!rows.length) continue;
+        const pair = data.games.find((g) => g.includes(t)),
+          j = pair.indexOf(t),
+          box = add($("board"), "section", "");
+        add(
+          box,
+          "h2",
+          t.team +
+            (j ? " vs " : " @ ") +
+            pair[1 - j].team +
+            " · " +
+            [...mins.values()].reduce((a, b) => a + b, 0) +
+            " min",
+        );
+        add(
+          box,
+          "small",
+          "Opponent adjustment · " +
+            Object.entries(t.matchup)
+              .map(([s, f]) => s + " ×" + f.toFixed(2))
+              .join(" / "),
+        );
+        for (const id of t.questionable) {
+          const btn = add(
+            box,
+            "button",
+            t.players.find((p) => p.id === id).name +
+              (out.has(id) ? " · OUT" : " · IN"),
+          );
+          btn.setAttribute("aria-pressed", !out.has(id));
+          btn.onclick = () => {
+            t.players.forEach((p) => edits.delete(p.id));
+            if (out.has(id)) out.delete(id);
+            else out.add(id);
+            draw();
+          };
+        }
+        const table = add(box, "table", ""),
+          head = add(table, "tr", "");
+        [
+          "Player",
+          "Report",
+          "GP",
+          "MIN",
+          "REB",
+          "AST",
+          "3PA",
+          "3PT",
+          stat + " source",
+          stat === "MIN" ? "—" : k + "+",
+          "Fair odds",
+        ].forEach((s) => add(head, "th", s));
+        for (const { p, minutes, value, prob, source, sim } of rows.sort(
+          (a, b) => (b.avg ?? -1) - (a.avg ?? -1),
+        )) {
+          const tr = add(table, "tr", ""),
+            details = add(add(tr, "td", ""), "details", "");
+          add(details, "summary", p.name);
+          const info = add(details, "small", inspectPlayer(p));
+          info.style.cssText = "white-space:pre-wrap;width:300px";
+          add(tr, "td", p.status);
+          add(tr, "td", p.games);
+          const input = add(add(tr, "td", ""), "input", "");
+          Object.assign(input, {
+            type: "number",
+            min: 0,
+            max: 48,
+            value: minutes,
+            disabled: !status(t, p),
+          });
+          input.setAttribute("aria-label", p.name + " minutes");
+          input.style.width = "4em";
+          if (edits.has(p.id)) input.style.borderColor = "#65e4cc";
+          input.onchange = () => {
+            const before = edits.get(p.id);
+            if (input.value === "") edits.delete(p.id);
+            else if (input.checkValidity()) edits.set(p.id, +input.value);
+            else {
+              input.reportValidity();
+              input.value = minutes;
+              return;
+            }
+            if (!rotation(t)) {
+              if (before === undefined) edits.delete(p.id);
+              else edits.set(p.id, before);
+              alert("Release another minute edit to keep 240 minutes.");
+            }
+            draw();
+          };
+          const attempts = p.model?.["3PT"]?.attempts;
+          for (const category of ["REB", "AST", "3PA", "3PT"]) {
+            const v =
+              category === "3PA"
+                ? attempts == null
+                  ? null
+                  : (attempts * minutes) / p.model.minutes
+                : value(category);
+            const model = p.model?.[category === "3PA" ? "3PT" : category];
+            const cell = add(
+              tr,
+              "td",
+              v == null
+                ? "—"
+                : v.toFixed(2) + (model?.source === "STIG tracking" ? "" : "*"),
+            );
+            cell.title = model?.source || p.fallback?.[category] || "Missing";
+          }
+          const tag = add(tr, "td", source);
+          if (source.includes("fallback") || source === "Missing")
+            tag.style.color = "#ffd08c";
+          add(
+            tr,
+            "td",
+            prob == null
+              ? "—"
+              : (100 * prob).toFixed(1) + "% " + (sim ? "MC" : "Pois"),
+          );
+          add(tr, "td", prob > 0 ? (1 / prob).toFixed(2) : "—");
+        }
+      }
+      $("title").textContent = stat + " leaders · filtered slate";
+      $("leaders").replaceChildren();
+      for (const [i, r] of rank
+        .sort((a, b) => b.avg - a.avg)
+        .slice(0, 10)
+        .entries())
+        add(
+          $("leaders"),
+          "small",
+          i +
+            1 +
+            ". " +
+            r.p.name +
+            " · " +
+            r.team +
+            " · " +
+            r.avg.toFixed(2) +
+            " · " +
+            r.source,
+        );
+      if (!$("board").children.length)
+        $("board").textContent = "No matching players";
+    }
+    $("game").oninput = () => {
+      games();
+      draw();
+    };
+    $("team").oninput = () => {
+      players();
+      draw();
+    };
+    $("sort").oninput = () => {
+      $("line").value = { REB: 5, AST: 4, "3PT": 2, MIN: 1 }[$("sort").value];
+      draw();
+    };
+    for (const id of ["player", "search", "line"]) $(id).oninput = draw;
+    $("reset").onclick = () => {
+      edits.clear();
+      out.clear();
+      draw();
+    };
+    $("legacy").ontoggle = () => {
+      if ($("legacy").open) drawLegacy();
+    };
+    $("clear").onclick = () => {
+      for (const id of ["game", "search", "role"]) $(id).value = "";
+      games();
+      draw();
+    };
+    for (const id of ["metric", "role", "mkb"]) $(id).oninput = renderSaved;
+    games();
+    draw();
+    if (location.protocol.startsWith("http")) refreshShooting();
+    else
+      $("progress").textContent =
+        "Open the hosted dashboard for saved simulations.";
+  </script>
+</html>
