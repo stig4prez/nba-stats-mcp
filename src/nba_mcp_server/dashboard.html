@@ -10,7 +10,7 @@ section{background:#101f34;padding:16px;margin:18px 0;border-radius:14px;overflo
 table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap}
 td,th{padding:9px;border-bottom:1px solid #24344b}td:first-child,th:first-child{text-align:left}
 tr:hover{background:#1f3350}h2{margin:4px}small{display:block;margin:8px 0}
-</style><main><b>STIG / NBA</b><h1>Full slate</h1><p id=meta></p>
+</style><main><b>STIG / NBA</b><h1>Full slate</h1><p id=meta></p><section hidden id=shooting></section>
 <select id=game aria-label="Game"><option value="">All games</option></select>
 <select id=team aria-label="Team"></select><select id=player aria-label="Player"></select>
 <input id=search placeholder="Find a player" aria-label="Search">
@@ -25,6 +25,31 @@ tr:hover{background:#1f3350}h2{margin:4px}small{display:block;margin:8px 0}
 <div id=board></div></main><script>
 const data=__DATA__, $=id=>document.getElementById(id), out=new Set(), edits=new Map();
 function add(parent,tag,text){const el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+async function refreshShooting(){
+ const panel=$('shooting');
+ try{
+  const response=await fetch('/stig/'+data.date+'/shooting',{cache:'no-store'});
+  if(!response.ok)throw Error();
+  const job=await response.json();
+  if(job.state==='unknown')return;
+  panel.hidden=false;
+  panel.replaceChildren();
+  add(panel,'h2','STIG-3PT · '+job.state+' · '+job.done+' / '+(job.total||'…'));
+  add(panel,'small','Pregame rotation · uncalibrated simulations · independent of minute edits');
+  const table=add(panel,'table',''),head=add(table,'tr','');
+  const keys=Array.from({length:7},(_,i)=>(i+1)+'+');
+  for(const label of ['Player','Team','MIN','3PA','3PM',...keys,'Source','Missing'])add(head,'th',label);
+  for(const p of job.players){
+   const row=add(table,'tr','');
+   for(const v of [p.player,p.team,p.minutes,p.attempts?.toFixed(2),p.makes?.toFixed(2),
+      ...keys.map(k=>p.probabilities?(100*p.probabilities[k]).toFixed(1)+'%':'—'),
+      p.source,p.missing||p.gaps.join(', ')])add(row,'td',v??'—');
+  }
+  if(job.state==='completed')return;
+ }catch{panel.hidden=false;panel.textContent='STIG-3PT progress unavailable. Retrying…'}
+ setTimeout(refreshShooting,10000);
+}
+if(location.protocol.startsWith('http'))refreshShooting();
 const teams=data.games.flat();
 $('meta').textContent=data.date+' · '+data.games.length+' games · '+teams.reduce((n,t)=>n+t.players.length,0)+' players · '+data.source;
 $('notes').textContent='NBA cutoff '+(data.cutoff||'unavailable')+' · '+data.boxes+' ESPN games for rotations and opponent factors · '+(data.generated||'Legacy snapshot')+'. '+(data.injuryReport||'ESPN roster statuses.');

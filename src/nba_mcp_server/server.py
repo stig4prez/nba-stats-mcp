@@ -2557,7 +2557,10 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 return await tracking(n)
             except Exception:
                 return {}
-        base, recent = await safe_tracking(0), await safe_tracking(last_n_games)
+        cache = (_slate_inputs.get() or {}).get("shooting_cache", {})
+        if "distance" not in cache:
+            cache["distance"] = await safe_tracking(0), await safe_tracking(last_n_games)
+        base, recent = cache["distance"]
         async def optional_style(split):
             try:
                 result = await get_three_point_tracking(season=args["season"], date_to=date_to, split=split)
@@ -2571,8 +2574,10 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                 return json.loads(result[0].text)["data"]["rows"]
             except Exception:
                 return []
-        catch = await optional_style("Catch and Shoot") if base and recent else {}
-        pull = await optional_style("Pullups") if base and recent else {}
+        if "style" not in cache:
+            cache["style"] = (await optional_style("Catch and Shoot"),
+                              await optional_style("Pullups")) if base and recent else ({}, {})
+        catch, pull = cache["style"]
         opponents = await opponent_rows() if any(p.get("opponent") for p in players) else []
         output = {"players": [], "missing": [], "calibrated": False}
         for p in players:
@@ -2998,12 +3003,60 @@ async def get_stig_full_slate(day: str) -> list[TextContent]:
     return await _tool_impl("get_stig_full_slate", {"day": day}, impl)
 
 
+async def _shooting_control(day, action, offset=0):
+    from .shooting_jobs import control
+    return await asyncio.to_thread(control, day, action, offset)
+
+
+@mcp.tool()
+async def start_stig_3pt_slate(day: str) -> dict:
+    """Queue one STIG-3PT job per NBA date (YYYY-MM-DD)."""
+    return await _shooting_control(day, "start")
+
+
+@mcp.tool()
+async def check_stig_3pt_slate(day: str) -> dict:
+    """Read durable STIG-3PT progress and retry status."""
+    return await _shooting_control(day, "status")
+
+
+@mcp.tool()
+async def resume_stig_3pt_slate(day: str) -> dict:
+    """Retry a failed or delayed STIG-3PT job from its checkpoint."""
+    return await _shooting_control(day, "resume")
+
+
+@mcp.tool()
+async def get_stig_3pt_results(day: str, offset: int = 0) -> dict:
+    """Read up to 20 committed STIG-3PT rows starting at zero-based offset."""
+    return await _shooting_control(day, "results", offset)
+
+
+@mcp.custom_route("/stig/{day}/shooting", methods=["GET"])
+async def shooting_progress(request):
+    from starlette.responses import JSONResponse
+    from .shooting_jobs import progress
+    return JSONResponse(await asyncio.to_thread(progress, request.path_params["day"]),
+                        headers={"Cache-Control": "no-store"})
+
+
 @mcp.custom_route("/stig/{day}", methods=["GET"])
 async def stig_dashboard(request):
     from starlette.responses import HTMLResponse
     from .full_slate import dashboard, saved
 
     data = await asyncio.to_thread(saved, request.path_params["day"])
+    if not data:
+        from .shooting_jobs import dashboard_data, control
+        day = request.path_params["day"]
+        data = await asyncio.to_thread(dashboard_data, day)
+        if not data:
+            try:
+                job = await asyncio.to_thread(control, day)
+            except ValueError:
+                return HTMLResponse("Invalid date", status_code=400)
+            if job["state"] != "unknown":
+                return HTMLResponse('<meta http-equiv="refresh" content="10">STIG-3PT · ' + job["state"])
     if not data:
         return HTMLResponse("Run get_stig_full_slate for this date first.", status_code=404)
     return HTMLResponse(dashboard(data))
