@@ -65,8 +65,14 @@ async def inputs(season, cutoff):
     )
     raw = await s.fetch_nba_data(s.NBA_STATS_API + "/leaguedashplayershotlocations", params)
     zones = {}
-    if raw:
-        block = raw["resultSets"]
+    zone_error = None
+    zone_gaps = {}
+    try:
+        if not raw:
+            raise ValueError("NBA shot locations unavailable")
+        block = raw.get("resultSets", raw.get("resultSet"))
+        if isinstance(block, list):
+            block = block[0]
         cat, cols = block["headers"]
         for row in block["rowSet"]:
             group = {"corner": [0, 0], "above": [0, 0]}
@@ -75,10 +81,18 @@ async def inputs(season, cutoff):
                 if cols["columnNames"][i : i + 2] != ["FGM", "FGA"]:
                     raise ValueError("Unexpected NBA zone schema")
                 pair = group["corner" if "Corner" in label else "above"]
-                pair[0] += row[i + 1] or 0
-                pair[1] += row[i] or 0
-            zones[str(row[0])] = group
-    return dict(logs=logs, zones=zones)
+                made, attempted = row[i : i + 2]
+                if made is None or attempted is None or not 0 <= made <= attempted:
+                    zone_gaps[str(row[0])] = f"Missing or invalid zone: {label}"
+                    break
+                pair[0] += attempted
+                pair[1] += made
+            else:
+                zones[str(row[0])] = group
+    except (TypeError, ValueError, IndexError, KeyError) as exc:
+        zones = {}
+        zone_error = f"shot locations: {exc}"
+    return dict(logs=logs, zones=zones, zone_error=zone_error, zone_gaps=zone_gaps)
 
 
 async def engine(fn, rows, season, cutoff):
@@ -117,6 +131,8 @@ async def predict(rows, season, cutoff, bulk, *, shooting=False):
 
                 target[stat] = dict(
                     mean=r["makes"],
+                    adjustments=r["adjustments"],
+                    simulations=r["simulations"],
                     source="STIG tracking"
                     if r["volume_source"] == "tracking_cross_checked"
                     else "STIG box-volume fallback",
@@ -244,12 +260,13 @@ async def identify(output, season, bulk):
         roster = await s.fetch_nba_data(
             s.NBA_STATS_API + "/commonteamroster", dict(TeamID=str(codes[code]), Season=season)
         )
+        roster_index = defaultdict(dict)
         if roster:
             for r in unpack(roster["resultSets"][0]):
                 if str(r["TeamID"]) == str(codes[code]):
-                    index[code, key(r["PLAYER"])][str(r["PLAYER_ID"])] = "NBA roster"
+                    roster_index[key(r["PLAYER"])][str(r["PLAYER_ID"])] = "NBA roster"
         for p in t["players"]:
-            matches = index[code, key(p["name"])]
+            matches = roster_index[key(p["name"])] or index[code, key(p["name"])]
             if len(matches) == 1:
                 p["nba_id"], p["verified_by"] = next(iter(matches.items()))
     # Inactive players may have no team roster or league game log. Require
@@ -279,3 +296,108 @@ async def identify(output, season, bulk):
                     and str(bio["BIRTHDATE"])[:10] == birth
                 ):
                     p.update(nba_id=str(bio["PERSON_ID"]), verified_by="NBA bio (team unconfirmed)")
+
+
+async def shooting_feeds(season, cutoff, recent):
+    """Fetch each window once. Missing player bins stay absent even on a totals match."""
+    issues = {}
+
+    async def load(split, label, n=0):
+        index = {}
+        try:
+            result = await s.get_three_point_tracking(
+                season=season, date_to=cutoff, last_n_games=n, split=split
+            )
+            response = json.loads(result[0].text)
+            data = response.get("data") or {}
+            groups = data.get("groups", {})
+            distance = split == "Closest Defender"
+            if data.get("missing") or len(groups) != (4 if distance else 1):
+                issues[label] = str(
+                    data.get("missing") or response.get("error") or "missing groups"
+                )
+            for group, rows in groups.items():
+                for row in rows:
+                    pid = str(row["PLAYER_ID"])
+                    if not pid.isdecimal() or int(pid) <= 0:
+                        raise ValueError("invalid tracking identity")
+                    a, m, g = (float(row[k]) for k in ("FG3A", "FG3M", "GP"))
+                    if not (0 <= m <= a and g > 0 and all(v.is_integer() for v in (a, m, g))):
+                        raise ValueError("invalid tracking counts")
+                    if distance:
+                        bins = index.setdefault(pid, {})
+                        if group in bins:
+                            raise ValueError(f"duplicate {pid} in {group}")
+                        bins[group] = row
+                        index.setdefault(row["PLAYER_NAME"].strip().casefold(), bins)
+                    else:
+                        if pid in index:
+                            raise ValueError(f"duplicate {pid}")
+                        index[pid] = row
+        except Exception as exc:
+            issues[label] = f"{type(exc).__name__}: {exc}"
+            return {}
+        return index
+
+    return (
+        await load("Closest Defender", "season"),
+        await load("Closest Defender", "recent", recent),
+        await load("Catch and Shoot", "catch"),
+        await load("Pullups", "pull"),
+        issues,
+    )
+
+
+async def context(snapshot, season, cutoff, bulk):
+    teams = sum(snapshot["games"], [])
+    for team in teams:
+        for p in team["players"]:
+            pid = str(p.get("nba_id", ""))
+            if not re.fullmatch("[1-9][0-9]*", pid):
+                p.pop("nba_id", None)
+            else:
+                p["nba_id"] = pid
+    if not any(t.get("opponent") for t in teams):
+        return
+    params = dict.fromkeys(
+        "Conference DateFrom Division GameScope GameSegment Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange StarterBench VsConference VsDivision".split(),
+        "",
+    )
+    params.update(
+        DateTo=s._assist_cutoff(cutoff),
+        LastNGames=0,
+        LeagueID="00",
+        MeasureType="Advanced",
+        Month=0,
+        OpponentTeamID=0,
+        PORound=0,
+        PaceAdjust="N",
+        PerMode="PerGame",
+        Period=0,
+        PlusMinus="N",
+        Rank="N",
+        Season=season,
+        SeasonType="Regular Season",
+        TeamID=0,
+    )
+    try:
+        raw = await s.fetch_nba_data(s.NBA_STATS_API + "/leaguedashteamstats", params)
+        pace = {
+            str(r["TEAM_ID"]): float(r["PACE"])
+            for r in s._assist_rows(raw, "PACE")
+            if 0 < float(r["PACE"]) < 200
+        }
+    except (TypeError, KeyError, ValueError) as exc:
+        for t in teams:
+            t["pace_error"] = f"NBA pace: {exc}"
+        return
+    codes = {
+        r["TEAM_ABBREVIATION"]: str(r["TEAM_ID"]) for rows in bulk["logs"].values() for r in rows
+    }
+    for t in teams:
+        try:
+            own, opp = (pace[codes[CODES.get(x, x)]] for x in (t["team"], t["opponent"]))
+            t["pace_multiplier"] = (own + opp) / (2 * own)
+            t["opponent_id"] = codes[CODES.get(t["opponent"], t["opponent"])]
+        except KeyError as exc:
+            t["pace_error"] = f"Missing team pace: {exc}"
