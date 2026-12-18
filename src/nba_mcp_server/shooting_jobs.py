@@ -20,8 +20,12 @@ def path():
     return os.getenv("STIG_DB", "stig-slate.sqlite3")
 
 
-def connect():
-    db = sqlite3.connect(path(), timeout=5)
+def connect(*, worker_connection=False):
+    # The worker takes sole ownership after setup in the executor. Keep lock
+    # waits short for its subsequent synchronous checkpoints on the event loop.
+    db = sqlite3.connect(
+        path(), timeout=0.05 if worker_connection else 5, check_same_thread=not worker_connection
+    )
     db.row_factory = sqlite3.Row
     db.executescript("""
         CREATE TABLE IF NOT EXISTS shooting_jobs(
@@ -349,7 +353,7 @@ async def worker():
                 except BlockingIOError:
                     logger.info("STIG worker lock held, waiting")
                 else:
-                    with closing(connect()) as db:
+                    with closing(await asyncio.to_thread(connect, worker_connection=True)) as db:
                         beat = asyncio.create_task(heartbeat(db))
                         try:
                             while True:

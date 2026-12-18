@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sqlite3
@@ -148,6 +149,7 @@ async def test_private_replication_retry(client, monkeypatch):
 async def test_original(client, monkeypatch, tmp_path):
     raw = Path(os.environ["STIG_PR11_FILE"]).read_bytes()
     assert b.sha(raw) == b.ORIGINAL
+    assert b.sha(b.encode(b.parse(raw, b.DAY, b.signing_key()))) == b.DEC18_DIGEST
     rows = [json.loads(line) for line in raw.splitlines()]
     assert (await client.post(URL, content=raw + b" ", headers=AUTH)).status_code == 400
     for expected in ("restored", "unchanged"):
@@ -200,3 +202,119 @@ async def test_projection_validation(client):
         await client.post(URL, json=b.sign(data, b.signing_key()), headers=AUTH)
     ).status_code == 409
     assert jobs.control(b.DAY)["state"] == "queued"
+
+
+def remote(monkeypatch, data, failure=None):
+    monkeypatch.setenv("STIG_GITHUB_TOKEN", "mock")
+    monkeypatch.setenv("STIG_BACKUP_REPO", "example/backups")
+    envelope = b.sign(data, b.signing_key())
+    digest = envelope["sha256"]
+    if failure in ("sha256", "signature"):
+        envelope[failure] = "0" * 64
+    if failure == "filename":
+        digest = "1" * 64
+    calls = []
+
+    def github(req):
+        calls.append((req.method, req.headers.get("authorization"), req.url.path))
+        if failure == "timeout":
+            raise httpx.ReadTimeout("simulated")
+        if failure == "api":
+            return httpx.Response(503)
+        if "/contents/" not in req.url.path:
+            return httpx.Response(200, json={"private": failure != "public"})
+        if req.url.path.endswith("/stig"):
+            return httpx.Response(200, json=[dict(type="dir", name=b.DAY)])
+        if req.url.path.endswith(b.DAY):
+            names = [digest]
+            if failure == "multiple":
+                names.append("0" * 64)
+            return httpx.Response(200, json=[dict(type="file", name=d + ".json") for d in names])
+        return httpx.Response(200, content=b.encode(envelope))
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(github), **kw)
+    )
+    return calls
+
+
+async def test_cold_recovery(client, monkeypatch):
+    snapshot = json.loads(Path(b.__file__).with_name("dec18.json").read_bytes())
+    rows = [
+        dict(
+            id=p["id"],
+            team=t["team"],
+            player=p["name"],
+            status=p["status"],
+            nba_id=p.get("nba_id"),
+            minutes=None,
+            source="Unavailable",
+            missing="fixture",
+        )
+        for t, p, _ in jobs.candidates(snapshot)
+    ]
+    assert len(rows) == 326
+    data = b.completed(b.DAY, snapshot, rows, len(rows))
+    monkeypatch.setattr(b, "DEC18_DIGEST", b.sha(b.encode(data)))
+    calls = remote(monkeypatch, data, "multiple")
+    await b.recover()
+    await b.recover()
+    assert len(calls) == 6
+    assert all(c[:2] == ("GET", "Bearer mock") for c in calls)
+    assert (await client.get("/stig/" + b.DAY)).status_code == 200
+    assert (await client.get(URL, headers=AUTH)).json()["payload"] == data
+    with closing(jobs.connect()) as db:
+        assert not db.execute("SELECT 1 FROM shooting_backups").fetchone()
+        assert not await jobs.step(db)
+
+
+@pytest.mark.parametrize(
+    "failure", ["signature", "sha256", "filename", "timeout", "api", "public", "credentials"]
+)
+async def test_failed_recovery(client, monkeypatch, failure):
+    from unittest.mock import AsyncMock
+
+    calls = remote(monkeypatch, sample(), failure)
+    if failure == "credentials":
+        monkeypatch.delenv("STIG_GITHUB_TOKEN")
+    worker = AsyncMock()
+    monkeypatch.setattr(jobs, "worker", worker)
+    await server.background()
+    worker.assert_awaited_once()
+    assert len(calls) == (
+        0 if failure == "credentials" else 1 if failure in ("timeout", "api", "public") else 4
+    )
+    assert jobs.control(b.DAY)["state"] == "unknown"
+    assert (await client.get("/healthz")).text == "ok"
+
+
+async def test_preserve_existing(client, monkeypatch):
+    existing = sample()
+    b.restore(existing)
+    changed = sample()
+    changed["players"][0]["missing"] = "different"
+    calls = remote(monkeypatch, changed)
+    await b.recover()
+    assert len(calls) == 2
+    assert (await client.get(URL, headers=AUTH)).json()["payload"] == existing
+
+
+async def test_health_during_locked_startup(client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    worker = AsyncMock()
+    monkeypatch.setattr(jobs, "worker", worker)
+    with closing(sqlite3.connect(jobs.path())) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        start = asyncio.get_running_loop().time()
+        task = asyncio.create_task(server.background())
+        try:
+            await asyncio.sleep(0.05)
+            assert (await client.get("/healthz")).status_code == 200
+            assert asyncio.get_running_loop().time() - start < 2
+            worker.assert_not_awaited()
+        finally:
+            db.rollback()
+            await asyncio.wait_for(task, timeout=2)
+    worker.assert_awaited_once()

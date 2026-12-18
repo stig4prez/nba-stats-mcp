@@ -6,7 +6,15 @@
 
 The last checkpoint and an independent copy of the completed slate commit together. A separate task checks every five seconds, verifies repository privacy, writes a signed file to the default branch and reads back the exact bytes. It never sends a replacement file SHA. Identical deliveries are safe. Unverified copies stay queued with a two-minute retry delay. Refreshing the slate preserves the queued copy. Successful delivery releases the local queue payload.
 
-**A pending upload can still be lost if the instance disappears.** Wait for the verified log and check the file before restarting. The service requires manual restore after local data loss. It does not fetch or run models at startup for recovery. Keep an independent offline copy. The private repository holds plaintext data and Git history. Restrict membership, monitor repo size and token expiry, and keep the signing key in a password manager. This is a results backup only. It excludes other database tables, previous archives and in-progress jobs.
+**A pending upload can still be lost if the instance disappears.** Wait for the verified log and check the file before restarting. The service checks private backups on startup. Recovery never requests model inputs or schedules a calculation. Keep an independent offline copy. The private repository holds plaintext data and Git history. Restrict membership, monitor repo size and token expiry, and keep the signing key in a password manager. This is a results backup only. It excludes other database tables, previous archives and in-progress jobs.
+
+## Cold starts
+
+`GET /healthz` returns 200 and `ok` as soon as HTTP is serving. It does not check data readiness. Check the timestamped package import, transport, SQLite and recovery logs, then verify the desired date at `/stig/{day}/shooting`. Render's start command imports FastMCP before application logging begins. Compare Render's command timestamp with the first package log to measure that interval.
+
+Recovery scans the private GitHub Contents API once per start, with five-second network timeouts and a 30-second overall wait before normal queue processing. HTTP can serve during this wait. SQLite work already submitted to the executor can finish after the wait. The service checks December 18 first, preferring the verified digest below, then checks newer dates first. It downloads one signed file at a time (16 MiB maximum), verifies the filename, SHA-256, HMAC and roster, and inserts completed results transactionally. Existing jobs, rows and archives take precedence. Restores from GitHub do not enqueue another upload.
+
+Missing configuration, a failed scan or ambiguous versions leave data for the next start or manual recovery below. Check for a recovery log with the date, row count and digest. Avoid starting or refreshing a slate while checking recovery. A date can temporarily return 404 during the scan.
 
 ## Prepare and deploy only after approval
 

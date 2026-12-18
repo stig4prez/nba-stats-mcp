@@ -2,7 +2,8 @@
 
 import asyncio
 
-from nba_mcp_server.server import async_main
+from . import startup as startup
+from .server import async_main
 
 __version__ = "0.3.0"
 
