@@ -394,3 +394,37 @@ Supply one to three distinct bookmaker slugs. Each server process waits five sec
 uncached history calls and keeps up to 16 compressed responses in memory, scoped by credential.
 History expires after three days and discovery data after 15 minutes. Processes sharing a key
 must coordinate their requests to avoid provider rate limits.
+
+### Paper-only historical calibration
+
+Call `run_nhl_historical_study` with either of these inputs.
+
+- `{"fixture_id":"id1500023472909834"}` selects New Jersey versus Detroit.
+- `{"start_date":"2026-04-01","game_count":10}` selects the first completed NHL games from that UTC date. Supported counts are 1, 10, 50 and 100. Discovery stops after 108 days. Games without prices still count toward the requested sample.
+
+The tool makes read-only requests. A cold 100-game run takes at least eight minutes under
+the five-second cooldown. Allow a long MCP request timeout. Player and settlement requests
+can consume API quota. Rate limits and authorization errors can end the batch early.
+Check `gamesProcessed`, `gamesWithSamples`, per-game errors and `excluded` before using the summary.
+
+Historical observations retain the original OddsPapi ID. The server reads `playerName`
+from [OddsPapi odds](https://oddspapi.io/docs/get-odds) at verbosity 3 and caches
+identities by credential and ID for three days. It matches the scheduled UTC time and
+both teams against NHL scores, then joins [gamecenter roster names](https://api-web.nhle.com/v1/gamecenter/2026020496/play-by-play)
+and [box scores](https://api-web.nhle.com/v1/gamecenter/2026020496/boxscore)
+by NHL player and team ID. Names must match uniquely after case, accent and punctuation
+normalization. Missing names or team matches remain null. The server caches NHL responses
+in memory and retains up to 256 graded game summaries for three days.
+
+Only full-game **Yes** prices for skaters with positive ice time and recorded goals
+(including zero) qualify. The [settlement](https://oddspapi.io/docs/get-settlements)
+must be WIN or LOSE and agree with whether the skater scored. Voids, scratches, unknown
+settlements and unmatched players contribute no samples. A sportsbook with no eligible
+observations has null metrics.
+
+Each sportsbook reports mean implied probability (1 / decimal price, including margin),
+observed scoring frequency, mean squared probability error (Brier score), mean negative
+natural log likelihood, and absolute difference between mean probability and frequency.
+The same metrics are grouped by rounded American odds. Expected calibration error is the
+count-weighted mean of the groups’ absolute differences. Each eligible player quote has
+equal weight. The study does not place wagers.

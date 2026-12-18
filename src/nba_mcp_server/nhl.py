@@ -15,11 +15,14 @@ from http.client import HTTPException, HTTPSConnection
 from threading import Lock
 from urllib.parse import urlencode
 
+from . import nhl_results
+
 BOOKS = ("fanatics", "fanduel", "draftkings")
 LEAGUE = {"sportId": 15, "tournamentId": 234, "statusId": 2}
 _lock = Lock()
 _next_call = {}
 _cache = OrderedDict()
+_identity_cache = OrderedDict()
 
 
 class ResearchError(Exception):
@@ -62,7 +65,7 @@ def _get(endpoint, params, key):
         if historical:
             if data["fixtureId"] != params["fixtureId"] or not isinstance(data["bookmakers"], dict):
                 raise ResearchError("invalid_response")
-        elif endpoint == "fixture":
+        elif endpoint in ("fixture", "odds", "settlements"):
             if data["fixtureId"] != params["fixtureId"]:
                 raise ResearchError("invalid_response")
         elif not isinstance(data, list):
@@ -70,7 +73,10 @@ def _get(endpoint, params, key):
         raw = json.dumps(data, ensure_ascii=False)
         if key in raw:
             raise ResearchError("invalid_response")
-        ttl = 259200 if historical else 900
+        if endpoint == "odds":
+            data = nhl_results.identities(data)
+            raw = json.dumps(data)
+        ttl = 259200 if historical or endpoint in ("odds", "settlements") else 900
         _cache[identity] = (time.monotonic() + ttl, gzip.compress(raw.encode(), compresslevel=1))
         while len(_cache) > 16:
             _cache.popitem(last=False)
@@ -214,7 +220,7 @@ def _extract(game, catalog, books, history):
     }
 
 
-def _research(key, game, books):
+def research_records(key, game, books):
     catalog = [m for m in markets(key)["markets"] if m["period"] == "fulltime"]
     if not catalog:
         raise ResearchError("full_game_market_not_found")
@@ -223,7 +229,74 @@ def _research(key, game, books):
         {"fixtureId": game["fixtureId"], "bookmakers": ",".join(sorted(books))},
         key,
     )
-    return _extract(game, catalog, books, history)
+    result = _extract(game, catalog, books, history)
+    return result, enrich(key, result)
+
+
+def _research(key, game, books):
+    return research_records(key, game, books)[0]
+
+
+def _names(key, fixture_id, ids, errors=None):
+    scope = hashlib.sha256(key.encode()).digest()
+    with _lock:
+        now = time.monotonic()
+        names = {
+            pid: name
+            for pid in ids
+            for expires, name in [_identity_cache.get((scope, pid), (0, None))]
+            if expires > now
+        }
+    if ids - names.keys():
+        try:
+            fetched = _get("odds", {"fixtureId": fixture_id, "verbosity": 3, "language": "en"}, key)
+        except LOOKUP_ERRORS as exc:
+            if errors is None:
+                raise
+            errors.append(str(exc) if isinstance(exc, ResearchError) else "identity_lookup_failed")
+            return names
+        with _lock:
+            for pid, name in fetched.items():
+                _identity_cache[scope, pid] = (now + 259200, name)
+            while len(_identity_cache) > 10000:
+                _identity_cache.popitem(last=False)
+        names.update(fetched)
+    return names
+
+
+LOOKUP_ERRORS = (
+    ResearchError,
+    OSError,
+    HTTPException,
+    ValueError,
+    TypeError,
+    KeyError,
+    AttributeError,
+)
+
+
+def enrich(key, result):
+    game = result["fixture"]
+    rows = result["observations"]
+    names, records = {}, {}
+    result["nhlGameId"] = None
+    result["lookupErrors"] = []
+    if rows:
+        names = _names(
+            key, game["fixtureId"], {r["playerId"] for r in rows}, result["lookupErrors"]
+        )
+        if game.get("participant1Name") and game.get("participant2Name"):
+            try:
+                result["nhlGameId"], records = nhl_results.game_records(game)
+            except LOOKUP_ERRORS:
+                result["lookupErrors"].append("nhl_lookup_failed")
+    for row in rows:
+        name = names.get(row["playerId"])
+        record = records.get(nhl_results.normalize(name or ""), {})
+        row.update(
+            playerName=name, teamName=record.get("teamName"), nhlPlayerId=record.get("nhlPlayerId")
+        )
+    return records
 
 
 def historical(key, fixture_id, bookmakers):
@@ -234,12 +307,16 @@ def historical(key, fixture_id, bookmakers):
         or any(not re.fullmatch(r"[a-z0-9_.+-]+", b) for b in books)
     ):
         raise ResearchError("invalid_bookmakers")
+    return _research(key, completed_fixture(key, fixture_id), books)
+
+
+def completed_fixture(key, fixture_id):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", fixture_id):
         raise ResearchError("invalid_fixture_id")
     game = _get("fixture", {"fixtureId": fixture_id}, key)
     if not _completed(game):
         raise ResearchError("not_completed_nhl_fixture")
-    return _research(key, game, books)
+    return game
 
 
 def diagnostic(key, start_date):
