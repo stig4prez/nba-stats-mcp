@@ -159,7 +159,7 @@ async def test_tracking_pipeline(queue, monkeypatch, attempts, matched, partial)
 
     fetch = AsyncMock(side_effect=feed)
     monkeypatch.setattr(server, "fetch_nba_data", fetch)
-    log = dict(GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
+    log = dict(PLAYER_ID=1, TEAM_ID=10, GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
     bulk = dict(
         logs={"1": [log]},
         zones={"1": {"corner": [1, 1], "above": [attempts - 1, 1]}},
@@ -170,6 +170,9 @@ async def test_tracking_pipeline(queue, monkeypatch, attempts, matched, partial)
     for _ in range(2):
         r = await jobs.project_one((queue, player, 30), "2026-27", "2026-12-17", bulk)
         assert r["conditional_on_playing"]
+        grade = r["model"]["tracking_grade"]
+        assert grade["label"] == ("Full Tracking" if attempts == 4 else "Partial Tracking")
+        assert grade["season"]["percent"] == grade["recent"]["percent"] == 400 / attempts
         assert (r["source"] == "STIG tracking") == matched
         assert r["model"]["style"] and r["model"]["zones"]
         assert r["model"]["simulations"] == 20000

@@ -2738,6 +2738,9 @@ async def get_stig_three_point_slate(players: list[dict[str, Any]], season: str 
                     corner_share=float(p.get("corner_share", 0.0)), corner_pct=float(p.get("corner_pct", pct)),
                     above_pct=float(p.get("above_pct", pct)), role_multiplier=float(p.get("role_multiplier", 1)),
                     pace_multiplier=float(p.get("pace_multiplier", 1))*float(p.get("fatigue_multiplier", 1)), defense_multiplier=float(p.get("defense_multiplier", 1)))
+                from .distance_grade import assess
+                if bulk is not None:
+                    row["tracking_grade"] = assess(bulk, key if key.isdecimal() else pid, a, b, last_n_games)
                 row.update({"player": name, "attempt_rate": rate, "shrunk_pct": pct, "missing_adjustments": missing,
                     "season_distance_splits": a, "recent_distance_splits": b, "season_minutes_match": sm, "recent_minutes_match": rm, "volume_source": source, "fallback_reason": mismatch, "data_coverage": {"historical_minutes": True, "tracking_totals_matched": source == "tracking_cross_checked", "supplied_adjustments": len(supplied)-len(missing), "possible_adjustments": len(supplied)}, "tracking_splits_diagnostic_only": source == "box_score_fallback", "adjustments": adjustments, "style_tracking_available": "style_efficiency" in adjustments, "data_quality": "partial" if missing or source == "box_score_fallback" else "inputs_supplied_unverified"})
                 for field in ("line", "mkb"):
