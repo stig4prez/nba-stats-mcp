@@ -400,7 +400,12 @@ async def recover():
                 if day == DAY and DEC18_DIGEST in digests:
                     digest = DEC18_DIGEST
                 elif day == "2026-12-19":
-                    if MORNING not in digests or digests - EARLIER != {MORNING}:
+                    # Reject malformed entries, duplicates and incomplete listings as well.
+                    if (
+                        MORNING not in digests
+                        or digests - EARLIER != {MORNING}
+                        or len(files) != len(digests)
+                    ):
                         log.warning("STIG recovery requires manual backup selection for %s", day)
                         continue
                     digest = MORNING

@@ -229,6 +229,12 @@ def remote(monkeypatch, data, failure=None):
             names = [digest]
             if data["day"] == "2026-12-19":
                 names.extend(b.EARLIER)
+                if failure == "malformed":
+                    names.append("unrecognized")
+                if failure == "duplicate":
+                    names.append(digest)
+                if failure == "missing":
+                    names.remove(digest)
             if failure == "multiple":
                 names.append("0" * 64)
             return httpx.Response(200, json=[dict(type="file", name=d + ".json") for d in names])
@@ -322,7 +328,7 @@ async def test_health_during_locked_startup(client, monkeypatch):
     worker.assert_awaited_once()
 
 
-@pytest.mark.parametrize("failure", [None, "multiple", "signature", "filename", "sha256"])
+@pytest.mark.parametrize("failure", [None, "multiple", "signature", "filename", "sha256", "duplicate", "missing", "malformed"])
 async def test_dec19_selection(client, monkeypatch, failure):
     day = "2026-12-19"
     data = sample()
@@ -331,7 +337,7 @@ async def test_dec19_selection(client, monkeypatch, failure):
     calls = remote(monkeypatch, data, failure)
     await b.recover()
     assert all(method == "GET" for method, _, _ in calls)
-    assert len(calls) == (3 if failure in ("multiple", "filename") else 4)
+    assert len(calls) == (4 if failure in (None, "signature", "sha256") else 3)
     if len(calls) == 4:
         assert calls[-1][2].endswith("/" + b.MORNING + ".json")
     assert jobs.control(day)["state"] == ("unknown" if failure else "completed")
