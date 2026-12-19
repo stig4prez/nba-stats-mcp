@@ -21,6 +21,14 @@ def seconds(s):
     return 60 * int(m) + float(t)
 
 
+def offensive_end(events, teams):
+    # NBA appends a teamless game marker to the final possession.
+    for event in reversed(events):
+        if event.offense_team_id in teams:
+            return event
+    raise ValueError("No offensive team in segment")
+
+
 def reconstruct(root, gid):
     b = json.loads((root / f"game_details/live_{gid}.json").read_text())["game"]
     if b["gameId"] != gid or b["gameStatus"] != 3:
@@ -59,7 +67,7 @@ def reconstruct(root, gid):
                         e.event_num,
                     ]
                 )
-        end = p.events[-1]
+        end = offensive_end(p.events, teams)
         tid = end.offense_team_id
         if tid in teams:
             poss.append(
@@ -69,8 +77,9 @@ def reconstruct(root, gid):
                     n,
                     end.period,
                     end.clock,
-                    int(end.count_as_possession),
+                    1,  # all segments in the reconciliation candidate
                     sorted(end.current_players[next(t for t in teams if t != tid)]),
+                    int(p.events[-1].count_as_possession),
                 ]
             )
     players = []
