@@ -318,18 +318,17 @@ async def test_roster_timeout_does_not_block_pace_or_tracking(monkeypatch, tmp_p
 
 
 async def test_worker_waits_out_tracking_breaker_only_once(monkeypatch):
-    import time
+    from types import SimpleNamespace
 
     sleep = AsyncMock()
     monkeypatch.setattr(jobs.tracking.asyncio, "sleep", sleep)
-    monkeypatch.setattr(
-        server, "_stig_breaker_until", {"leaguedashplayerptshot": time.monotonic() + 60}
-    )
+    monkeypatch.setattr(jobs.tracking, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(server, "_stig_breaker_until", {"leaguedashplayerptshot": 160.0})
     bulk = {"shooting_cache": {}}
     for label in ("season", "recent"):
         fetch = AsyncMock(side_effect=[None, {"ok": True}])
         assert await jobs.tracking.retry_input(label, fetch, bulk=bulk) == {"ok": True}
-    assert 55 < sleep.await_args_list[0].args[0] <= 60
+    assert sleep.await_args_list[0].args[0] == 60
     assert sleep.await_args_list[1].args[0] == 0.5
 
 
