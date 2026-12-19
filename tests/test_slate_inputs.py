@@ -63,5 +63,6 @@ def test_only_detailed_progress_is_enriched(monkeypatch, tmp_path):
     detailed = jobs.progress(DAY, details=True)
     assert "pregame" not in plain["players"][0]
     assert detailed["players"][0].pop("pregame")["if_out"] == 0
+    assert detailed["players"][0].pop("tracking_grade") == {"label": "Unavailable"}
     assert detailed["players"] == plain["players"]
     assert "pregame" not in saved[0]
