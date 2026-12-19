@@ -492,6 +492,7 @@
       }
       renderSaved();
     }
+    let pregame;
     async function refreshShooting() {
       try {
         const response = await fetch(
@@ -504,6 +505,7 @@
           $("progress").textContent = "No saved shooting job for this date.";
           return;
         }
+        pregame = job.pregame;
         loadRows(job.players);
         $("progress").textContent =
           "Original simulations · " +
@@ -513,6 +515,12 @@
           " / " +
           (job.total || "…") +
           " records";
+        if (pregame) {
+          const pending = Object.keys(pregame.states).filter(t => pregame.states[t] === "pending");
+          $("progress").textContent += " · NBA snapshot " + pregame.issued +
+            " · Pending reports " + (pending.join(", ") || "none") +
+            " · Saved projections unchanged. Expand a player for shooting samples.";
+        }
         if (job.state === "completed") return;
       } catch (error) {
         console.error(error);
@@ -531,6 +539,19 @@
         add(block, "b", title);
         for (const item of items.length ? items : ["Unavailable"])
           add(block, "small", item);
+      }
+      if (p.pregame && pregame) {
+        const x = p.pregame;
+        const scenarios = [];
+        if (x.if_active != null) scenarios.push("If active · " + x.if_active + " saved MIN");
+        if (x.if_out === 0) scenarios.push("If out · 0 MIN");
+        group("NBA snapshot · " + x.availability, scenarios);
+        group("Through Dec 18 · all teams · 3PM / 3PA",
+          Object.entries(x.samples || {}).map(([k, [n, a, made]]) =>
+            (k === "season" ? "Season" : "Last " + k) + " (" + n + " games) · " + made + " / " + a));
+        for (const [field, bins] of Object.entries(x.splits || {}))
+          group(field + " · season 3PM / 3PA", bins.map(([a, made], i) =>
+            pregame.bins[field][i] + " · " + made + " / " + a));
       }
       const splits = (obj) =>
         Object.entries(obj || {}).map(
@@ -600,6 +621,8 @@
             : "Unavailable";
       const info = add(name, "small", p.team + " · " + p.role + " · ");
       add(info, "span", type).className = "tag " + type;
+      if (p.pregame)
+        add(name, "small", "NBA snapshot · " + p.pregame.availability);
       if (p.conditional_on_playing)
         add(name, "small", p.status + " · if active");
       const stats = add(head, "div", "");

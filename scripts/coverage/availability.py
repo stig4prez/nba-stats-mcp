@@ -10,7 +10,6 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from rebuild import write
 
 TEAMS = dict(
     zip(
@@ -65,6 +64,7 @@ def scenarios(status, minutes):
 
 
 def audit(backup, pdf, cutoff, out):
+    from rebuild import write
     import hashlib
 
     envelope = json.loads(backup.read_text())

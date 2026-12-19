@@ -51,3 +51,21 @@ Use Python 3.12, the PR #16 pbpstats pin, NumPy 2.3.5 and Poppler pdftotext. Set
 Run feeds.py with a new feed folder and the official PDF URL. Run availability.py with the private signed snapshot path, PDF path, ISO cutoff and output folder. It checks the payload hash and uses the snapshot as read-only input. It does not authenticate HMACs or restore production. Run backtest.py with the revised cache, revised results, feed folder and output folder. Run diagnostics.py with feed folder, revised results and output folder. Offline ZIP restoration uses restore.py with ZIP path, new destination and expected SHA-256 from the separately stored checksum file. Run unittest discovery in scripts/coverage and scripts/dec19.
 
 Review the aggregate outputs and the separate PR #17 startup safeguards. Require an authenticated staging restore, signature checks, endpoint failure tests and unchanged saved means before seeking any deployment approval. Keep all research commands outside the serving process. No rollout, merge or production weighting change is proposed.
+
+## December 19 dashboard inputs
+
+Only the detailed shooting view reads the packaged snapshot. The collector runs off Render with Python 3.10+, curl, pdftotext and Eastern time zone data. Choose the latest pre-tip PDF on the [NBA report index](https://official.nba.com/nba-injury-report-2026-27-season/). For example, from the repository root run
+
+```sh
+cache=$(mktemp -d)
+python scripts/coverage/dec19_inputs.py "$cache" https://ak-static.cms.nba.com/referee/injury/Injury-Report_2026-12-18_11_30PM.pdf "$cache/candidate.txt"
+diff -u src/nba_mcp_server/dec19_inputs.json "$cache/candidate.txt"
+```
+
+Use a fresh cache for a new issue. Confirm all eight club headings, every status and the PDF timestamp visually before replacing the packaged JSON in a reviewed change. Never commit the raw cache. This is a dated snapshot with no automatic refresh. Entries in sources contain UTC collection time and SHA-256 of each response.
+
+Game logs contain 410 regular season games through December 18, including all 12 that day. Samples use positive recorded minutes across all teams, ordered newest first. Each sample stores appearances, 3PA and 3PM. Each tracking bin stores 3PA and 3PM in the displayed label order. Missing bins contribute zero only when the observed groups exhaust both box totals and all games-played counts agree. Omitted families were unavailable or failed reconciliation. No possession or tracking multiplier is applied.
+
+The 11.30 pm ET report matched 26 official roster entries. Among the 115 saved rows, 113 match a current team and NBA ID and 109 have game samples. Exact season partitions cover 62 dribble, 61 touch, 59 shot clock and 37 defender-distance rows. Pending and unlisted statuses convey no clearance. The out scenario shows zero minutes without changing the saved rotation or redistributing minutes. Review the next reports for Charlotte, Chicago, Los Angeles Lakers and Orlando before using these inputs.
+
+After an authorized release check the existing dashboard and detailed shooting response for the report issue time and the original player count. Verify the signed recovery digest and worker status. If the overlay fails, revert this update to eb07772. There is no database migration or backup rewrite.
