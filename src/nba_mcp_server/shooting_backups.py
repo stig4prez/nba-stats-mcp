@@ -321,6 +321,15 @@ async def sender():
 DEC18_DIGEST = "39742e1842788c9028ef7b3ea953b386c82870f06a05f05973d855d8a5a90887"
 
 
+# Select the 119-row morning run only among the reviewed December 19 exports.
+# A new digest must trigger manual selection again. Authentication stays in import_remote.
+MORNING = "cf652ed8ffdb570192d3632373a176e91292461ffe5addcaea341a7907a5eb0d"
+EARLIER = {
+    "d35e305749e3284bbf9ec4287356eea41df8adb8eacab92fafa8262c6d8f65d1",
+    "e93b98d23fd0f825c7589881495612b7743150cc22f308c531868808656ffc7f",
+}
+
+
 def protected_days():
     with closing(jobs.connect()) as db:
         return {
@@ -390,6 +399,16 @@ async def recover():
                 }
                 if day == DAY and DEC18_DIGEST in digests:
                     digest = DEC18_DIGEST
+                elif day == "2026-12-19":
+                    # Reject malformed entries, duplicates and incomplete listings as well.
+                    if (
+                        MORNING not in digests
+                        or digests - EARLIER != {MORNING}
+                        or len(files) != len(digests)
+                    ):
+                        log.warning("STIG recovery requires manual backup selection for %s", day)
+                        continue
+                    digest = MORNING
                 elif len(digests) == 1:
                     digest = digests.pop()
                 else:

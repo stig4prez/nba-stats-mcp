@@ -224,9 +224,17 @@ def remote(monkeypatch, data, failure=None):
         if "/contents/" not in req.url.path:
             return httpx.Response(200, json={"private": failure != "public"})
         if req.url.path.endswith("/stig"):
-            return httpx.Response(200, json=[dict(type="dir", name=b.DAY)])
-        if req.url.path.endswith(b.DAY):
+            return httpx.Response(200, json=[dict(type="dir", name=data["day"])])
+        if req.url.path.endswith(data["day"]):
             names = [digest]
+            if data["day"] == "2026-12-19":
+                names.extend(b.EARLIER)
+                if failure == "malformed":
+                    names.append("unrecognized")
+                if failure == "duplicate":
+                    names.append(digest)
+                if failure == "missing":
+                    names.remove(digest)
             if failure == "multiple":
                 names.append("0" * 64)
             return httpx.Response(200, json=[dict(type="file", name=d + ".json") for d in names])
@@ -318,3 +326,20 @@ async def test_health_during_locked_startup(client, monkeypatch):
             db.rollback()
             await asyncio.wait_for(task, timeout=2)
     worker.assert_awaited_once()
+
+
+@pytest.mark.parametrize("failure", [None, "multiple", "signature", "filename", "sha256", "duplicate", "missing", "malformed"])
+async def test_dec19_selection(client, monkeypatch, failure):
+    day = "2026-12-19"
+    data = sample()
+    data["day"] = data["snapshot"]["date"] = day
+    monkeypatch.setattr(b, "MORNING", b.sha(b.encode(data)))
+    calls = remote(monkeypatch, data, failure)
+    await b.recover()
+    assert all(method == "GET" for method, _, _ in calls)
+    assert len(calls) == (4 if failure in (None, "signature", "sha256") else 3)
+    if len(calls) == 4:
+        assert calls[-1][2].endswith("/" + b.MORNING + ".json")
+    assert jobs.control(day)["state"] == ("unknown" if failure else "completed")
+    with closing(jobs.connect()) as db:
+        assert not db.execute("SELECT 1 FROM shooting_backups").fetchone()

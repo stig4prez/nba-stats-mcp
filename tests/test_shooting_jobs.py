@@ -159,7 +159,7 @@ async def test_tracking_pipeline(queue, monkeypatch, attempts, matched, partial)
 
     fetch = AsyncMock(side_effect=feed)
     monkeypatch.setattr(server, "fetch_nba_data", fetch)
-    log = dict(GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
+    log = dict(PLAYER_ID=1, TEAM_ID=10, GAME_ID="A", GAME_DATE="2026-12-16", MIN=30, FG3A=attempts, FG3M=2)
     bulk = dict(
         logs={"1": [log]},
         zones={"1": {"corner": [1, 1], "above": [attempts - 1, 1]}},
@@ -170,6 +170,9 @@ async def test_tracking_pipeline(queue, monkeypatch, attempts, matched, partial)
     for _ in range(2):
         r = await jobs.project_one((queue, player, 30), "2026-27", "2026-12-17", bulk)
         assert r["conditional_on_playing"]
+        grade = r["model"]["tracking_grade"]
+        assert grade["label"] == ("Full Tracking" if attempts == 4 else "Partial Tracking")
+        assert grade["season"]["percent"] == grade["recent"]["percent"] == 400 / attempts
         assert (r["source"] == "STIG tracking") == matched
         assert r["model"]["style"] and r["model"]["zones"]
         assert r["model"]["simulations"] == 20000
@@ -315,18 +318,17 @@ async def test_roster_timeout_does_not_block_pace_or_tracking(monkeypatch, tmp_p
 
 
 async def test_worker_waits_out_tracking_breaker_only_once(monkeypatch):
-    import time
+    from types import SimpleNamespace
 
     sleep = AsyncMock()
     monkeypatch.setattr(jobs.tracking.asyncio, "sleep", sleep)
-    monkeypatch.setattr(
-        server, "_stig_breaker_until", {"leaguedashplayerptshot": time.monotonic() + 60}
-    )
+    monkeypatch.setattr(jobs.tracking, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    monkeypatch.setattr(server, "_stig_breaker_until", {"leaguedashplayerptshot": 160.0})
     bulk = {"shooting_cache": {}}
     for label in ("season", "recent"):
         fetch = AsyncMock(side_effect=[None, {"ok": True}])
         assert await jobs.tracking.retry_input(label, fetch, bulk=bulk) == {"ok": True}
-    assert 55 < sleep.await_args_list[0].args[0] <= 60
+    assert sleep.await_args_list[0].args[0] == 60
     assert sleep.await_args_list[1].args[0] == 0.5
 
 
