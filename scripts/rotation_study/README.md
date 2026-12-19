@@ -39,3 +39,13 @@ python "$S/evaluate.py" "$CACHE" "$OUT/paired.csv"
 OPENBLAS_NUM_THREADS=1 python "$S/score.py" "$OUT"
 python -m unittest discover -s "$S"
 ```
+
+## December 19 prospective minutes comparison
+
+The frozen private file was completed at 2026-12-19 13:44:18 UTC before the first scheduled tip at 23:00 UTC. SHA-256 is `cc82402676dfb5e69360cee54c45b7cf05da1d0ad5201232d6bf4a3f846de014`. Keep this commitment fixed regardless of later availability updates.
+
+The morning signed export supplied 119 records. The shadow comparison uses its original supported 112 production minutes, 3PA, 3PM and seven probability lines. Require exact replay of each original with the same 20,000 simulations and seed before varying minutes. The alternative averages the last three and last ten positive-minute appearance means with equal weight, using available appearances if fewer, capped at 48. It is an individual conditional forecast without team rotation redistribution. Never overwrite the active slate. Local digest comparison is distinct from independent HMAC authentication.
+
+Primary endpoint is paired minutes MAE. Also report 3PA and 3PM MAE, RMSE, forecast-minus-actual bias, mean Brier and ten-bin ECE over 1+ through 7+. Wait for all four official final boxes. Exclude DNP, missing identity and unavailable forecasts from both arms and report exclusions. Do not change weights after one slate.
+
+With the locked forecasts.json in a private folder, use the project Python environment with NumPy and curl. Run `python scripts/rotation_study/grade_dec19.py "$PRIVATE_FOLDER"`. The grader checks the exact commitment, team identities, game IDs and final statuses. Do not regenerate predictions for grading.
