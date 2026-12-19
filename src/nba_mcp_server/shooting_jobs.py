@@ -341,15 +341,30 @@ async def step(db):
     return True
 
 
+def _lock_worker(lock):
+    """Acquire until the caller closes this file. Never wait behind another worker."""
+    if os.name == "nt":
+        import msvcrt
+
+        # Windows permits a range lock past EOF, including on an empty lock file.
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError as exc:
+            raise BlockingIOError("Worker lock unavailable") from exc
+    else:
+        import fcntl
+
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 async def worker():
     logger.info("Starting STIG worker db=%s", path())
     while True:
         try:
-            import fcntl
-
             with open(path() + ".shooting.lock", "a") as lock:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _lock_worker(lock)
                 except BlockingIOError:
                     logger.info("STIG worker lock held, waiting")
                 else:

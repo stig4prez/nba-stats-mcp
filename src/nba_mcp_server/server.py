@@ -3069,6 +3069,13 @@ async def healthz(request):
     return PlainTextResponse("ok", headers={"Cache-Control": "no-store"})
 
 
+@mcp.custom_route("/admin/stig/verify-dec19", methods=["POST"])
+async def verify_dec19(request):
+    from .backup_review import endpoint
+
+    return await endpoint(request)
+
+
 @mcp.custom_route("/admin/stig/{day}/backup", methods=["GET", "POST"])
 async def stig_backup(request):
     from .shooting_backups import endpoint
