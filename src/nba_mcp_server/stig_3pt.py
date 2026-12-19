@@ -2,6 +2,7 @@
 import math
 import random
 
+
 def project(minutes, attempts_per_minute, corner_share, corner_pct, above_pct,
             role_multiplier=1.0, pace_multiplier=1.0, defense_multiplier=1.0,
             minutes_sd=3.0, rate_cv=0.15, efficiency_strength=80,

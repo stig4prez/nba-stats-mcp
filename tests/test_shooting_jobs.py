@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import closing
 from unittest.mock import AsyncMock
 
@@ -296,7 +297,8 @@ async def test_roster_timeout_does_not_block_pace_or_tracking(monkeypatch, tmp_p
     pace = {"resultSets": [{"headers": ["TEAM_ID", "PACE"], "rowSet": [[1, 100], [2, 104]]}]}
     empty = {"resultSets": [{"headers": ["FG3A"], "rowSet": []}]}
     valid = {"resultSets": [{"headers": ["FG3A"], "rowSet": [[4]]}]}
-    upstream = AsyncMock(side_effect=[TimeoutError(), pace, empty, valid])
+    # wait_for raises asyncio.TimeoutError, distinct from TimeoutError on 3.10.
+    upstream = AsyncMock(side_effect=[asyncio.TimeoutError(), pace, empty, valid])
     monkeypatch.setattr(server, "_fetch_nba_data_original", upstream)
     assert await server.fetch_nba_data(server.NBA_STATS_API + "/commonteamroster") is None
     team = dict(team="GS", opponent="NY", players=[])
@@ -346,3 +348,13 @@ def test_dashboard_details_are_opt_in(queue):
     assert shown["factors"] == {"pace_multiplier": 1.01}
     assert "feed_errors" not in shown["adjustments"]
     assert jobs.control(DAY, "results")["players"][0]["model"] == model
+
+
+def test_worker_lock_is_exclusive_and_released_on_close(tmp_path):
+    path = tmp_path / "queue.shooting.lock"
+    with path.open("a") as other:
+        with path.open("a") as owner:
+            jobs._lock_worker(owner)
+            with pytest.raises(BlockingIOError):
+                jobs._lock_worker(other)
+        jobs._lock_worker(other)

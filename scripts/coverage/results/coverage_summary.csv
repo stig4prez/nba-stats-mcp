@@ -1,0 +1,9 @@
+day,field,n,exact,invalid,discrepant,missing
+2026-12-17,DribbleRange,119,115,0,2,2
+2026-12-17,TouchTimeRange,119,114,0,3,2
+2026-12-17,ShotClockRange,119,109,0,8,2
+2026-12-17,CloseDefDistRange,119,67,0,50,2
+2026-12-18,DribbleRange,120,81,36,1,2
+2026-12-18,TouchTimeRange,120,80,36,2,2
+2026-12-18,ShotClockRange,120,79,36,3,2
+2026-12-18,CloseDefDistRange,120,53,36,29,2
