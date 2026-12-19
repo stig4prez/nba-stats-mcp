@@ -1,3 +1,5 @@
+> Historical PR #16 results. For the corrected terminal possession handling and updated coverage see ../coverage/README.md. Use a fresh derived directory.
+
 # December 19 STIG-3PT research replay
 
 This is an offline reconstruction from free NBA LiveData and NBA advanced boxes. The prior Portland cache, patches and report were unavailable. These files document a new audit. Production code, weights, dashboard, checkpoints and signed snapshots are unchanged. Render reported live revision 65bc37f, which excludes open PR #14 (e8b519b).
