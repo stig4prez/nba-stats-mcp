@@ -335,7 +335,7 @@ def _usable_slate_response(url, data):
     if not url.endswith(("/leaguedashplayerptshot", "/leaguedashteamstats",
                          "/leaguedashteamshotlocations", "/leaguedashplayershotlocations",
                          "/leaguegamelog", "/leaguedashoppptshot", "/leaguedashptteamdefend",
-                         "/synergyplaytypes", "/leagueseasonmatchups")):
+                         "/synergyplaytypes", "/leagueseasonmatchups", "/leaguedashteamptshot")):
         return True
     if not isinstance(data, dict):
         return False
@@ -2504,14 +2504,23 @@ async def get_stig_slate_rankings(players: list[dict[str, Any]], season: str | N
 
 # ==================== STIG three-point tracking ====================
 
-@mcp.tool(description="NBA three-point shooting tracking by catch-and-shoot, pull-up, or defender distance. Totals with inclusive historical cutoff; missing data is reported, not zero.")
-async def get_three_point_tracking(player: str = "", team: str = "", season: str | None = None, last_n_games: int = 0, date_to: str = "", split: str = "Catch and Shoot") -> list[TextContent]:
-    args = {"player": player, "team": team, "season": season or get_current_season(), "last_n_games": last_n_games, "date_to": date_to, "split": split}
+@mcp.tool(description="NBA three-point shooting tracking by catch-and-shoot, pull-up, or defender distance. Use level=team for team totals or level=player for players. Optional team name or ID. Pull-up aliases return Pullups. Inclusive date cutoff.")
+async def get_three_point_tracking(player: str = "", team: str = "", season: str | None = None, last_n_games: int = 0, date_to: str = "", split: str = "Catch and Shoot", level: Literal["player", "team"] = "player") -> list[TextContent]:
+    if re.sub(r"[\s_-]+", "", split.casefold()) in {"pullup", "pullups", "pullupshot", "pullupshots", "pullupshooting"}:
+        split = "Pullups"
+    endpoint = "leaguedashteamptshot" if level == "team" else "leaguedashplayerptshot"
+    args = {"player": player, "team": team, "season": season or get_current_season(), "last_n_games": last_n_games, "date_to": date_to, "split": split, "level": level}
     async def impl():
+        if level == "team" and player:
+            raise ValueError("Player filters require level=player")
         if split not in ("Catch and Shoot", "Pullups", "Closest Defender") or not 0 <= last_n_games <= 82:
             raise ValueError("Invalid shooting split or game window")
         params = dict.fromkeys("College Conference Country DateFrom Division DraftPick DraftYear GameScope GeneralRange Height Location Outcome PlayerExperience PlayerPosition SeasonSegment ShotClockRange ShotDistRange StarterBench TouchTimeRange DribbleRange VsConference VsDivision Weight CloseDefDistRange".split(), "")
         params.update({"DateTo": _assist_cutoff(date_to), "LeagueID": "00", "LastNGames": last_n_games, "Month": 0, "OpponentTeamID": 0, "PORound": 0, "PerMode": "Totals", "Season": args["season"], "SeasonType": "Regular Season", "TeamID": _resolve_team(team)[0] if team else 0})
+        if level == "team":
+            for key in "College Country DraftPick DraftYear GameScope Height PlayerExperience PlayerPosition StarterBench Weight".split():
+                params.pop(key)
+            params.update(TeamID=0, Period=0, GameSegment="")
         ranges = ["0-2 Feet - Very Tight", "2-4 Feet - Tight", "4-6 Feet - Open", "6+ Feet - Wide Open"] if split.startswith("Closest") else [split]
         groups = {}
         errors = {}
@@ -2520,11 +2529,12 @@ async def get_three_point_tracking(player: str = "", team: str = "", season: str
                 query = dict(params)
                 if split.startswith("Closest"):
                     query["CloseDefDistRange"] = group
-                    endpoint = "leaguedashplayerptshot"
                 else:
                     query["GeneralRange"] = group
-                    endpoint = "leaguedashplayerptshot"
                 rows = _assist_rows(await fetch_nba_data(f"{NBA_STATS_API}/{endpoint}", query), "FG3A")
+                if level == "team" and team:
+                    tid = _resolve_team(team)[0]
+                    rows = [r for r in rows if str(r["TEAM_ID"]) == str(tid)]
                 if player:
                     q = player.strip().casefold()
                     rows = [r for r in rows if str(r.get("PLAYER_ID")) == q or str(r.get("PLAYER_NAME", "")).casefold() == q]
@@ -2537,7 +2547,7 @@ async def get_three_point_tracking(player: str = "", team: str = "", season: str
                 errors[group] = str(exc)
         if not groups:
             raise ValueError(f"Shooting tracking unavailable: {errors}")
-        return f"{len(groups)} shooting groups; {len(errors)} unavailable", {"groups": groups, "missing": errors, "filters": args, "source": "NBA leaguedashplayerptshot", "per_mode": "Totals"}
+        return f"{len(groups)} shooting groups; {len(errors)} unavailable", {"groups": groups, "missing": errors, "filters": args, "source": f"NBA {endpoint}", "per_mode": "Totals"}
     return await _tool_impl("get_three_point_tracking", args, impl)
 
 
@@ -2825,19 +2835,20 @@ async def _stig_zone_profile(pid, season, date_to):
 
 
 
-async def _defense_rows(endpoint, params, required, filters, limit=30, offset=0):
+async def _league_rows(endpoint, params, required, filters, limit=30, offset=0):
     raw = await fetch_nba_data(f"{NBA_STATS_API}/{endpoint}", params)
     if not raw:
         raise ValueError(f"{endpoint} unavailable or empty for requested filters")
     sets = raw.get("resultSets") or raw.get("resultSet")
     for block in sets if isinstance(sets, list) else [sets]:
         headers = block["headers"]
-        if endpoint == "leaguedashteamshotlocations":
+        if endpoint in ("leaguedashteamshotlocations", "leaguedashplayershotlocations"):
             groups = {h["name"]: h for h in headers}
             zones = groups["SHOT_CATEGORY"]
             cols = groups["columns"]["columnNames"]
             skip, span = zones["columnsToSkip"], zones["columnSpan"]
-            if span != 3 or cols[:skip] != ["TEAM_ID", "TEAM_NAME"]:
+            identity = ["PLAYER_ID", "PLAYER_NAME", "TEAM_ID"] if "player" in endpoint else ["TEAM_ID", "TEAM_NAME"]
+            if span != 3 or cols[:skip][:len(identity)] != identity:
                 raise ValueError("Unexpected zone layout")
             headers = cols[:skip]
             for i, name in enumerate(zones["columnNames"]):
@@ -2859,9 +2870,69 @@ async def _defense_rows(endpoint, params, required, filters, limit=30, offset=0)
     raise ValueError(f"Unexpected {endpoint} columns")
 
 
-def _defense_params(season):
+def _league_params(season):
     return dict(Season=season or get_current_season(), SeasonType="Regular Season",
                 PerMode="Totals", LeagueID="00")
+
+
+def _player_page(team_id, player_id, limit, offset):
+    if min(team_id, player_id, offset) < 0 or not 1 <= limit <= 100:
+        raise ValueError("IDs and offset must be nonnegative and limit must be 1–100")
+    return {"TEAM_ID": team_id, "PLAYER_ID": player_id}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_offensive_play_types(
+    play_type: Literal["Spotup", "OffScreen", "Handoff", "PRBallHandler", "PRRollman"] = "Spotup",
+    team_id: int = 0, player_id: int = 0, season: str | None = None,
+    limit: int = 50, offset: int = 0,
+) -> list[TextContent]:
+    """Synergy player offense for one regular-season play type. POSS is possessions,
+    POSS_PCT is frequency, PPP is scoring efficiency. Includes FG_PCT, EFG_PCT
+    and PERCENTILE. Zero IDs select league-wide data. Follow next_offset for more.
+    """
+    args = locals()
+
+    async def impl():
+        filters = _player_page(team_id, player_id, limit, offset)
+        filters.update(TYPE_GROUPING="offensive", PLAY_TYPE=play_type)
+        params = _league_params(season)
+        params.update(SeasonYear=params.pop("Season"), PlayerOrTeam="P",
+                      TypeGrouping="offensive", PlayType=play_type)
+        required = set(filters) | {"PLAYER_NAME", "TEAM_ABBREVIATION", "POSS", "POSS_PCT",
+                                   "PPP", "FG_PCT", "EFG_PCT", "PERCENTILE"}
+        data = await _league_rows("synergyplaytypes", params, required, filters, limit, offset)
+        return f"{play_type} offense, {data['total']} player rows", data
+
+    return await _tool_impl("get_offensive_play_types", args, impl)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_player_three_point_locations(
+    team_id: int = 0, player_id: int = 0, season: str | None = None,
+    limit: int = 50, offset: int = 0,
+) -> list[TextContent]:
+    """Regular-season player threes by left corner, right corner and above the break.
+    Returns FGM, FGA and FG_PCT. Backcourt is excluded. Zero IDs select league-wide
+    data. Follow next_offset for more. Team filter uses the NBA row's TEAM_ID.
+    """
+    args = locals()
+
+    async def impl():
+        filters = _player_page(team_id, player_id, limit, offset)
+        params = _league_params(season)
+        params.update(DistanceRange="By Zone", MeasureType="Base", TeamID=0, LastNGames=0,
+                      Month=0, OpponentTeamID=0, PORound=0, Period=0, Rank="N",
+                      PaceAdjust="N", PlusMinus="N")
+        fields = ["PLAYER_ID", "PLAYER_NAME", "TEAM_ID", "TEAM_ABBREVIATION"]
+        fields.extend(f"{zone}_{stat}" for zone in ("Left Corner 3", "Right Corner 3", "Above the Break 3")
+                      for stat in ("FGM", "FGA", "FG_PCT"))
+        data = await _league_rows("leaguedashplayershotlocations", params, set(fields),
+                                  filters, limit, offset)
+        data["rows"] = [{k: row[k] for k in fields} for row in data["rows"]]
+        return f"Three-point locations, {data['total']} player rows", data
+
+    return await _tool_impl("get_player_three_point_locations", args, impl)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
@@ -2881,7 +2952,7 @@ async def get_opponent_shooting(
     async def impl():
         if distance and view != "proximity":
             raise ValueError("Distance requires proximity view")
-        params = _defense_params(season)
+        params = _league_params(season)
         params.update(dict.fromkeys("Conference DateFrom DateTo Division GameSegment Location Outcome SeasonSegment VsConference VsDivision".split(), ""))
         params.update(LastNGames=0, Month=0, OpponentTeamID=0, PORound=0, Period=0, TeamID=0)
         if view == "zones":
@@ -2900,7 +2971,7 @@ async def get_opponent_shooting(
             endpoint = "leaguedashptteamdefend"
             params.update(DefenseCategory="3 Pointers", ISTRound="")
             required = {"FG3A", "FG3_PCT", "NS_FG3_PCT"}
-        data = await _defense_rows(endpoint, params, required | {"TEAM_ID"}, {"TEAM_ID": team_id})
+        data = await _league_rows(endpoint, params, required | {"TEAM_ID"}, {"TEAM_ID": team_id})
         return f"Opponent shooting ({view}), {data['total']} teams", data
 
     return await _tool_impl("get_opponent_shooting", args, impl)
@@ -2917,10 +2988,10 @@ async def get_defensive_play_types(
     args = locals()
 
     async def impl():
-        params = _defense_params(season)
+        params = _league_params(season)
         params.update(SeasonYear=params.pop("Season"), PlayerOrTeam="T",
                       TypeGrouping="defensive", PlayType=play_type)
-        data = await _defense_rows("synergyplaytypes", params,
+        data = await _league_rows("synergyplaytypes", params,
                                    {"TEAM_ID", "TYPE_GROUPING", "PLAY_TYPE", "PPP", "POSS_PCT"},
                                    {"TEAM_ID": team_id, "TYPE_GROUPING": "defensive", "PLAY_TYPE": play_type})
         return (f"{play_type} defense, {data['total']} teams. Opponent play shares do not "
@@ -2940,10 +3011,10 @@ async def get_defensive_matchups(defender_id: int, offensive_player_id: int = 0,
     async def impl():
         if defender_id <= 0 or offensive_player_id < 0 or offset < 0:
             raise ValueError("Supply a positive defender ID and nonnegative opponent ID and offset")
-        params = _defense_params(season)
+        params = _league_params(season)
         params.update(DefPlayerID=defender_id, OffPlayerID=offensive_player_id or "",
                       DefTeamID="", OffTeamID="")
-        data = await _defense_rows("leagueseasonmatchups", params,
+        data = await _league_rows("leagueseasonmatchups", params,
                                    {"DEF_PLAYER_ID", "OFF_PLAYER_ID", "PARTIAL_POSS", "MATCHUP_FGA"},
                                    {"DEF_PLAYER_ID": defender_id, "OFF_PLAYER_ID": offensive_player_id},
                                    limit=25, offset=offset)

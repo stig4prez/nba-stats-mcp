@@ -491,3 +491,22 @@ Pass an NBA season such as `2026-27` and optionally a numeric team ID.
 * `get_defensive_matchups` queries LeagueSeasonMatchups for one required
   `defender_id` and optional `offensive_player_id`. Pass the returned
   `next_offset` as `offset` for subsequent pages of up to 25 rows.
+
+### Player offense and three-point tracking
+
+* `get_three_point_tracking(split="Pull-Up", player="1628983")` returns player
+  pull-ups under `groups.Pullups`. Use `level="team", team="Phoenix"` for team
+  totals. Leaving out the team returns all teams in team mode. In the default
+  player mode, a team filter retains the individual player rows.
+* `get_offensive_play_types(play_type="Spotup")` returns Synergy player
+  possessions (POSS), frequency (POSS_PCT), PPP, FG_PCT, EFG_PCT and PERCENTILE.
+  Also accepts OffScreen, Handoff, PRBallHandler and PRRollman.
+* `get_player_three_point_locations()` returns NBA player makes, attempts and
+  percentages separately for left corner, right corner and above the break.
+  Backcourt attempts are excluded.
+
+Both new player tools default to the current regular season. Omit numeric
+`team_id` and `player_id` for league-wide results. The server filters NBA rows
+by their reported IDs before pagination. Pages default to 50 rows (maximum 100).
+Pass `next_offset` as `offset` until null. Filters and pages share one cached
+league query per season and play type or location dataset.

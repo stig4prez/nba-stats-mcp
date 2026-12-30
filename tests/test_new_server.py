@@ -19,7 +19,7 @@ class TestNewServerV3:
     @pytest.mark.asyncio
     async def test_list_tools_parity(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 46
+        assert len(tools) == 48
         tool_names = [t.name for t in tools]
         for expected in (
             "get_scoreboard",

@@ -35,7 +35,7 @@ class TestJsonServerBasics:
     @pytest.mark.asyncio
     async def test_list_tools_count(self):
         tools = await mcp.list_tools()
-        assert len(tools) == 46
+        assert len(tools) == 48
 
 
 class TestNameResolution:
@@ -244,7 +244,7 @@ class TestAllToolsImplemented:
 
             tools = await mcp.list_tools()
             tool_names = [t.name for t in tools]
-            assert len(tool_names) == 46
+            assert len(tool_names) == 48
             monkeypatch.delenv("ODDSPAPI_API_KEY", raising=False)
 
             sample_args = {
