@@ -474,3 +474,20 @@ natural log likelihood, and absolute difference between mean probability and fre
 The same metrics are grouped by rounded American odds. Expected calibration error is the
 count-weighted mean of the groups’ absolute differences. Each eligible player quote has
 equal weight. The study does not place wagers.
+
+### Regular-season defense
+
+Pass an NBA season such as `2026-27` and optionally a numeric team ID.
+
+* `get_opponent_shooting` supports `zones` (LeagueDashTeamShotLocations),
+  `proximity` (LeagueDashOppPtShot, optional distance such as `6+ Feet - Wide Open`)
+  and `defended` (LeagueDashPtTeamDefend for threes). Corner 3 already includes
+  both corners. Backcourt is separate. Distance and observed accuracy provide
+  context for shot quality, not a modeled expected percentage.
+* `get_defensive_play_types` queries SynergyPlayTypes for one of `Spotup`,
+  `PRBallHandler`, `PRRollman`, `Handoff` or `OffScreen`. PPP measures points
+  allowed per possession. POSS_PCT measures the opponent play type's share.
+  None of these endpoints identifies switching, drop coverage or zone frequency.
+* `get_defensive_matchups` queries LeagueSeasonMatchups for one required
+  `defender_id` and optional `offensive_player_id`. Pass the returned
+  `next_offset` as `offset` for subsequent pages of up to 25 rows.

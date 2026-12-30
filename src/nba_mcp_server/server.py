@@ -34,7 +34,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -334,7 +334,8 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 def _usable_slate_response(url, data):
     if not url.endswith(("/leaguedashplayerptshot", "/leaguedashteamstats",
                          "/leaguedashteamshotlocations", "/leaguedashplayershotlocations",
-                         "/leaguegamelog")):
+                         "/leaguegamelog", "/leaguedashoppptshot", "/leaguedashptteamdefend",
+                         "/synergyplaytypes", "/leagueseasonmatchups")):
         return True
     if not isinstance(data, dict):
         return False
@@ -2822,6 +2823,133 @@ async def _stig_zone_profile(pid, season, date_to):
             zones[key][1] += int(r["SHOT_MADE_FLAG"])
     return zones
 
+
+
+async def _defense_rows(endpoint, params, required, filters, limit=30, offset=0):
+    raw = await fetch_nba_data(f"{NBA_STATS_API}/{endpoint}", params)
+    if not raw:
+        raise ValueError(f"{endpoint} unavailable or empty for requested filters")
+    sets = raw.get("resultSets") or raw.get("resultSet")
+    for block in sets if isinstance(sets, list) else [sets]:
+        headers = block["headers"]
+        if endpoint == "leaguedashteamshotlocations":
+            groups = {h["name"]: h for h in headers}
+            zones = groups["SHOT_CATEGORY"]
+            cols = groups["columns"]["columnNames"]
+            skip, span = zones["columnsToSkip"], zones["columnSpan"]
+            if span != 3 or cols[:skip] != ["TEAM_ID", "TEAM_NAME"]:
+                raise ValueError("Unexpected zone layout")
+            headers = cols[:skip]
+            for i, name in enumerate(zones["columnNames"]):
+                start = skip + i * span
+                headers.extend(f"{name}_{c.removeprefix('OPP_')}" for c in cols[start:start+span])
+        if not required.issubset(headers):
+            continue
+        rows = []
+        count = 0
+        for values in block["rowSet"]:
+            row = dict(zip(headers, values, strict=True))
+            if any(str(row[k]).lower() != str(v).lower() for k, v in filters.items() if v):
+                continue
+            if offset <= count < offset + limit:
+                rows.append(row)
+            count += 1
+        return {"endpoint": endpoint, "query": params, "rows": rows, "total": count,
+                "next_offset": offset + limit if count > offset + limit else None}
+    raise ValueError(f"Unexpected {endpoint} columns")
+
+
+def _defense_params(season):
+    return dict(Season=season or get_current_season(), SeasonType="Regular Season",
+                PerMode="Totals", LeagueID="00")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_opponent_shooting(
+    view: Literal["zones", "proximity", "defended"] = "zones",
+    team_id: int = 0, season: str | None = None,
+    distance: Literal["", "0-2 Feet - Very Tight", "2-4 Feet - Tight",
+                      "4-6 Feet - Open", "6+ Feet - Wide Open"] = "",
+) -> list[TextContent]:
+    """Regular-season defense. Zones separates corner, above-break and backcourt.
+    Proximity returns opponent FG3A, FG3_PCT and eFG by optional defender distance.
+    Defended compares defended threes to normal accuracy. These are shot quality
+    proxies, not expected FG%. Team ID 0 returns all teams.
+    """
+    args = locals()
+
+    async def impl():
+        if distance and view != "proximity":
+            raise ValueError("Distance requires proximity view")
+        params = _defense_params(season)
+        params.update(dict.fromkeys("Conference DateFrom DateTo Division GameSegment Location Outcome SeasonSegment VsConference VsDivision".split(), ""))
+        params.update(LastNGames=0, Month=0, OpponentTeamID=0, PORound=0, Period=0, TeamID=0)
+        if view == "zones":
+            endpoint = "leaguedashteamshotlocations"
+            params.update(DistanceRange="By Zone", MeasureType="Opponent", PaceAdjust="N",
+                          PlusMinus="N", Rank="N", GameScope="", PlayerExperience="",
+                          PlayerPosition="", ShotClockRange="", StarterBench="")
+            required = {f"{zone}_{field}" for zone in ("Left Corner 3", "Right Corner 3", "Above the Break 3")
+                        for field in ("FGM", "FGA", "FG_PCT")}
+        elif view == "proximity":
+            endpoint = "leaguedashoppptshot"
+            params.update(CloseDefDistRange=distance, DribbleRange="", GeneralRange="",
+                          ShotClockRange="", ShotDistRange="", TouchTimeRange="")
+            required = {"FG3A", "FG3_PCT"}
+        else:
+            endpoint = "leaguedashptteamdefend"
+            params.update(DefenseCategory="3 Pointers", ISTRound="")
+            required = {"FG3A", "FG3_PCT", "NS_FG3_PCT"}
+        data = await _defense_rows(endpoint, params, required | {"TEAM_ID"}, {"TEAM_ID": team_id})
+        return f"Opponent shooting ({view}), {data['total']} teams", data
+
+    return await _tool_impl("get_opponent_shooting", args, impl)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_defensive_play_types(
+    play_type: Literal["Spotup", "PRBallHandler", "PRRollman", "Handoff", "OffScreen"] = "Spotup",
+    team_id: int = 0, season: str | None = None,
+) -> list[TextContent]:
+    """Synergy regular-season team defense by opponent play type. PPP is points
+    allowed per possession. POSS_PCT cannot measure switching, drop or zone usage.
+    """
+    args = locals()
+
+    async def impl():
+        params = _defense_params(season)
+        params.update(SeasonYear=params.pop("Season"), PlayerOrTeam="T",
+                      TypeGrouping="defensive", PlayType=play_type)
+        data = await _defense_rows("synergyplaytypes", params,
+                                   {"TEAM_ID", "TYPE_GROUPING", "PLAY_TYPE", "PPP", "POSS_PCT"},
+                                   {"TEAM_ID": team_id, "TYPE_GROUPING": "defensive", "PLAY_TYPE": play_type})
+        return (f"{play_type} defense, {data['total']} teams. Opponent play shares do not "
+                "measure switching, drop coverage or zone frequency."), data
+
+    return await _tool_impl("get_defensive_play_types", args, impl)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+async def get_defensive_matchups(defender_id: int, offensive_player_id: int = 0,
+                                 season: str | None = None, offset: int = 0) -> list[TextContent]:
+    """Regular-season NBA player matchups for one defender, optionally vs one scorer.
+    Includes partial possessions and matchup shooting. Follow next_offset for more.
+    """
+    args = locals()
+
+    async def impl():
+        if defender_id <= 0 or offensive_player_id < 0 or offset < 0:
+            raise ValueError("Supply a positive defender ID and nonnegative opponent ID and offset")
+        params = _defense_params(season)
+        params.update(DefPlayerID=defender_id, OffPlayerID=offensive_player_id or "",
+                      DefTeamID="", OffTeamID="")
+        data = await _defense_rows("leagueseasonmatchups", params,
+                                   {"DEF_PLAYER_ID", "OFF_PLAYER_ID", "PARTIAL_POSS", "MATCHUP_FGA"},
+                                   {"DEF_PLAYER_ID": defender_id, "OFF_PLAYER_ID": offensive_player_id},
+                                   limit=25, offset=offset)
+        return f"{data['total']} tracked matchups for defender {defender_id}", data
+
+    return await _tool_impl("get_defensive_matchups", args, impl)
 
 
 async def _stig_opponent_zones(season, date_to):
