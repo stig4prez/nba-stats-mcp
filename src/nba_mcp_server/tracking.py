@@ -138,6 +138,7 @@ async def predict(rows, season, cutoff, bulk, *, shooting=False):
                     if r["volume_source"] == "tracking_cross_checked"
                     else "STIG box-volume fallback",
                     reason=r["fallback_reason"],
+                    tracking_grade=r.get("tracking_grade"),
                     attempts=r["attempts"],
                     season=r["season_minutes_match"]["attempts"],
                     recent=r["recent_minutes_match"]["attempts"],

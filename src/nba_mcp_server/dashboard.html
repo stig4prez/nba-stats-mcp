@@ -354,8 +354,8 @@
       starters are the top five by saved minutes per team.</small
     >
     <small
-      >Tracking uses matched distance and style. Partial uses matched distance
-      without verified style. Fallback uses box volume.</small
+      >Distance coverage uses the lower validated window. Full 100%, adjusted ≥90%,
+      partial ≥70%. Fallback includes failed checks. The scoring source is shown separately.</small
     >
     <small id="notice" hidden
       >MKB comparisons require supplied prices. Dashes indicate missing
@@ -553,6 +553,15 @@
           group(field + " · season 3PM / 3PA", bins.map(([a, made], i) =>
             pregame.bins[field][i] + " · " + made + " / " + a));
       }
+      group("Validated defender distance", ["season", "recent"].map(k => {
+        const w = p.tracking_grade?.[k];
+        const pct = w?.percent == null ? "—" : (Math.floor(w.percent * 100) / 100) + "%";
+        return k + " · " + pct + " · " + (w?.label || "Unavailable") +
+          (w?.attempts != null ? " · " + w.attempts + "/" + w.box_attempts + " 3PA" : "") +
+          (w?.reason ? " · " + w.reason : "");
+      }));
+      const gaps = [p.missing, ...(p.gaps || [])].filter(Boolean);
+      group("Missing model inputs", gaps.length ? gaps : ["None reported"]);
       const splits = (obj) =>
         Object.entries(obj || {}).map(
           ([label, pair]) => label + " · " + pair.join(" / "),
@@ -594,12 +603,8 @@
         p.source,
         [
           p.status,
-          p.missing,
           p.reason,
           p.inputs?.join(" · "),
-          p.gaps?.length
-            ? "Gaps · " + p.gaps.join(", ").replaceAll("_", " ")
-            : null,
         ].filter(Boolean),
       );
     }
@@ -611,14 +616,7 @@
         id = add(head, "div", "");
       id.className = "identity";
       const name = add(id, "div", p.player);
-      const type =
-        p.source === "STIG tracking"
-          ? p.model?.style
-            ? "Tracking"
-            : "Partial"
-          : p.probabilities
-            ? "Fallback"
-            : "Unavailable";
+      const type = p.tracking_grade?.label || (p.probabilities ? "Fallback" : "Unavailable");
       const info = add(name, "small", p.team + " · " + p.role + " · ");
       add(info, "span", type).className = "tag " + type;
       if (p.pregame)

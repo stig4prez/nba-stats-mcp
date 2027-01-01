@@ -396,7 +396,7 @@ def _dashboard_model(model):
     adjustments = model.get("adjustments", {})
     style = adjustments.get("style_efficiency") or {}
     display = {
-        key: model.get(key) for key in ("zones", "distance", "recent_distance", "style")
+        key: model.get(key) for key in ("zones", "distance", "recent_distance", "style", "tracking_grade")
     }
     display["factors"] = {
         k: v for k, v in model.get("factors", {}).items() if k.endswith("_multiplier")
@@ -432,7 +432,10 @@ def progress(day, details=False):
                 for r in read_rows(db, day, 0, status["done"])
             ]
         if details:
+            from . import distance_grade
             from .slate_inputs import annotate
+
+            distance_grade.annotate(day, status["players"])
 
             summary = annotate(day, status["players"])
             if summary:
