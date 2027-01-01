@@ -1,0 +1,18 @@
+# Temporary verification only — do not merge
+
+This review branch contains a one-time build command for the existing Python service. No route, worker, database operation, new dependency, paid job or service change is included. Preparation does not authorize a Render run. Require an independent GitHub approval of the current head and explicit permission to run and restore the temporary build setting. Do not deploy either release PR as part of this check.
+
+## Review checklist
+
+- Verify the service ID, private repository and fixed commit against the original morning archive. Compare the script on this branch with the pinned source at commit 0d76ff0e9376071094d1926fae9b813410e8d74b. Require byte equality and SHA-256 e718625662085fcf4320de1480d871e5e0bd36d3e0301cb34c1894db2c58580c. If any code changes, repin and re-review.
+- Inspect build-command.txt in full. Its anonymous HTTPS source fetch runs without STIG credentials. The script runs only after the checksum matches. Isolated Python uses the standard library without application imports. The GitHub token is handled only by two fixed-origin HTTPS GETs. No signing key is sent. No redirects, user inputs or payload submission interface are supported.
+- Confirm no custom pre-build hooks, other pending deploys or command wrappers that ignore failure. Require sufficient included build minutes and no incremental charge. Require Render access restricted to the authorized operator and log readers. If credentials are unavailable to the build, stop. Do not copy them, change their scope or try a substitute.
+- Run the synthetic tests locally with `python -B -m unittest discover -s tests -p test_temporary119.py`. They use test records only.
+
+## Authorized operator procedure after approval only
+
+1. Open [the service settings](https://dashboard.render.com/web/srv-dcfkk229lscs7398e7lg/settings). Confirm the Python Free service, manual deploys, main branch and unchanged live commit. Record the existing Build Command securely for restoration. Do not open or edit secret values.
+2. Under Build & Deploy, temporarily replace only Build Command with the reviewed single line from build-command.txt. Save without deploying if supported. If saving triggers a build, do not trigger another. Otherwise use Manual Deploy once on the unchanged production revision. Never change the start command, branch or environment. Keep other releases on hold.
+3. Check the build log for the successful source checksum and exactly one JSON result. Require verified true, record_count 119, error null and payload_digest cf652ed8ffdb570192d3632373a176e91292461ffe5addcaea341a7907a5eb0d. Anything else, including a missing result, is a failed verification. The command deliberately exits 1 in every case. Render should report a failed build and leave the current service running. That status alone proves nothing about the HMAC.
+4. Immediately after the build ends, on success or failure, restore the exact prior Build Command without deploying. Confirm the original setting, service revision and health. If a setting cannot be restored without deploying, stop and obtain separate authorization. Do not retry automatically. The command removes its temporary file on normal exit. No verifier is installed in the running service. Close this PR unmerged and remove the review branch after a successful check and confirmed cleanup. Retain only the sanitized result, revision and time. GitHub review history may remain.
+5. Keep the separate release approvals and normal signed cold recovery checks mandatory. This check cannot restore a dashboard or establish the correctness of projections.
